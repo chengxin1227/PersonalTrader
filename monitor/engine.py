@@ -55,6 +55,7 @@ from monitor.rules import (
     regular_halt50_rebound_ths_groups,
     matched_day_gain_tier,
     peak_leaderboard_line,
+    quote_turnover,
     render_message,
     save_rules,
     sudden_baseline,
@@ -72,6 +73,7 @@ from monitor.session import (
     afterhours_open_window,
     session_board_slot,
     session_late_window,
+    session_open_window,
     afterhours_stable_due,
     afterhours_stable_missed,
     check_reminder_text,
@@ -286,20 +288,35 @@ def _board_slot_for_rule(rule: Rule) -> datetime | None:
     return session_board_slot(session, interval_minutes=interval)
 
 
-def _board_min_volume(rule: Rule, slot: datetime) -> int | None:
-    """Waive volume only on the session-open board slot."""
-    minimum = rule.condition.min_volume
-    if minimum is None:
-        return None
+def _board_open_slot(rule: Rule, slot: datetime) -> bool:
+    """True when this board slot is the session open (volume/turnover waived)."""
     kind = rule.condition.type
     open_at = {
         ConditionType.AFTERHOURS_GAIN: AFTERHOURS_START,
         ConditionType.PREMARKET_GAIN: PREMARKET_START,
         ConditionType.REGULAR_GAIN: REGULAR_START,
     }.get(kind)
-    if open_at is not None and slot.time() == open_at:
+    return open_at is not None and slot.time() == open_at
+
+
+def _board_min_volume(rule: Rule, slot: datetime) -> int | None:
+    """Waive volume only on the session-open board slot."""
+    minimum = rule.condition.min_volume
+    if minimum is None:
+        return None
+    if _board_open_slot(rule, slot):
         return None
     return int(minimum)
+
+
+def _board_min_turnover(rule: Rule, slot: datetime) -> float | None:
+    """Waive dollar-volume floor only on the session-open board slot."""
+    minimum = rule.condition.min_turnover
+    if minimum is None:
+        return None
+    if _board_open_slot(rule, slot):
+        return None
+    return float(minimum)
 
 
 def _is_day_spike_rule(rule: Rule) -> bool:
@@ -362,6 +379,10 @@ def _sorts_ths_by_peak_fade(rule: Rule) -> bool:
         return False
     if _is_halt_or_day_rule(rule):
         return False
+    # Rebound singles have their own halt vs 50% subgroup write; do not dump the
+    # whole touch pool into whichever leg the latest alert happened to pick.
+    if _is_peak_rebound_rule(rule):
+        return False
     return (
         _is_touched_leaderboard(rule)
         and rule.condition.min_regular_touch is not None
@@ -374,6 +395,18 @@ def _skips_ths_rule_group(rule: Rule) -> bool:
     if _is_leaderboard_rule(rule):
         return False
     return bool(rule.skip_ths_group)
+
+
+def _sorts_ths_by_entity_change(rule: Rule) -> bool:
+    """Halt/50% fade + rebound 同花顺 groups: sort by 实体涨幅 (price−open)/open."""
+    return rule.id in {"regular-halt50-fade-board", "regular-halt50-rebound"}
+
+
+def entity_change_pct(price: float | None, daily_open: float | None) -> float:
+    """Tonghuashun 实体涨幅% = (price − open) / open × 100."""
+    if price is None or daily_open is None or daily_open <= 0:
+        return float("-inf")
+    return (float(price) - float(daily_open)) / float(daily_open) * 100.0
 
 
 def peak_fade_score(peak: float | None, close: float | None) -> float:
@@ -512,11 +545,15 @@ def _is_high_priority(
     *,
     moment: datetime | None = None,
 ) -> bool:
-    """High-priority Pushover, except afterhours_open rules during the open window.
+    """High-priority Pushover for Important-reminder (and listed rule ids).
 
-    Those still go to 我的自选, but use normal priority for the first N minutes.
+    ``notify: Important-reminder`` singles match timed 重点提醒 priority.
+    ``high_priority_rule_ids`` can still mark other notifies as high.
+    afterhours_open rules stay normal priority during the AH open window.
     """
-    if rule.id not in important.high_priority_rule_ids:
+    listed = rule.id in important.high_priority_rule_ids
+    important_notify = (rule.notify or "").strip() == CHECK_REMINDER_NOTIFY
+    if not listed and not important_notify:
         return False
     watch = important.watchlist
     if rule.id in watch.afterhours_open and afterhours_open_window(
@@ -1303,16 +1340,21 @@ class MonitorEngine:
                     halt_record_rules = rules + [
                         rule for rule in active_halt if not _is_close_rule(rule)
                     ]
+                    # Fade/rebound only set include_circuit_breaker; they still need
+                    # RTH Halt check so upward_halt marks exist for 熔断 vs 50% splits.
+                    if not halt_record_rules:
+                        halt_record_rules = [
+                            rule
+                            for rule in config.rules
+                            if rule.enabled
+                            and rule.condition.include_circuit_breaker
+                            and rule.condition.type is ConditionType.REGULAR_GAIN
+                        ][:1]
                     if halt_record_rules and self._breaker_due():
-                        newly_halted: list[Quote] = []
-                        seen_halt: set[str] = set()
-                        for rule in halt_record_rules:
-                            for quote in await self._record_circuit_breakers(rule):
-                                if quote.symbol in seen_halt:
-                                    continue
-                                seen_halt.add(quote.symbol)
-                                newly_halted.append(quote)
-                            self._note_opend_ok()
+                        newly_halted = await self._record_circuit_breakers(
+                            halt_record_rules[0]
+                        )
+                        self._note_opend_ok()
                         for rule in active_halt:
                             if _is_close_rule(rule):
                                 continue
@@ -1794,6 +1836,13 @@ class MonitorEngine:
         for minimum in floors:
             for symbol in self.store.day_gain_symbols(minimum, days):
                 floors_by_symbol.setdefault(symbol, []).append(minimum)
+        ceiling = rule.condition.max_recent_day_change
+        if ceiling is not None:
+            floors_by_symbol = {
+                symbol: hit
+                for symbol, hit in floors_by_symbol.items()
+                if not self.store.saw_day_gain(symbol, ceiling, days)
+            }
         symbols = sorted(floors_by_symbol)
         if afterhours:
             marks = await self._saved_afterhours_quotes(client, symbols)
@@ -1939,7 +1988,8 @@ class MonitorEngine:
                     )
                     if match is not None:
                         ordered.append(match)
-                if not ordered:
+                # Empty rule_ids = plain timed ping (e.g. 准备买入); otherwise need ≥1 live rule.
+                if reminder.rule_ids and not ordered:
                     continue
                 self._check_reminder_inflight.add(stamp)
                 pending.append(
@@ -1954,7 +2004,7 @@ class MonitorEngine:
         for stamp, key, label, rules, sync_watchlist in pending:
             try:
                 await self._deliver_check_reminder(label, [rule.name for rule in rules])
-                if sync_watchlist:
+                if sync_watchlist and rules:
                     await self._sync_important_reminder_watchlist(config, rules)
             except Exception as exc:  # noqa: BLE001
                 self._check_reminder_inflight.discard(stamp)
@@ -2010,7 +2060,7 @@ class MonitorEngine:
         text = check_reminder_text(label, names)
         routes = getattr(self, "routes", None)
         notify = CHECK_REMINDER_NOTIFY
-        # Check reminders are afterhours-tied (16:15 / 18:00 / 19:50 / 03:00 ET) → 今日盘后自选.
+        # Check reminders (12:30 / 15:45 / 16:15 / 18:00 / 19:45 ET) → 今日盘后/盘中自选 by session.
         session = et_session_name() or "盘后"
         slack_url = ""
         token = ""
@@ -2129,12 +2179,11 @@ class MonitorEngine:
         delivered = False
         if self.pushover is not None and (token or routes is None):
             try:
-                # ttl=0: do not expire with the session; priority=1 so it is hard to miss.
+                # ttl=0: do not expire with the session. Normal priority — not 重点提醒.
                 await self.pushover.send_text(
                     message,
                     title=title,
                     token=token,
-                    priority=1,
                     sound="pushover",
                     ttl=0,
                 )
@@ -2860,13 +2909,18 @@ class MonitorEngine:
                 day, key, observed, session=trough_session
             )
             quote.session_high_pct = peak
-            # Volume / late window only gate alerts — trough still updates above.
+            # Volume / turnover / late window only gate alerts — trough still updates above.
             if not in_late:
                 continue
             if rule.condition.min_volume is not None and (
                 quote.volume is None or quote.volume <= rule.condition.min_volume
             ):
                 continue
+            turnover_min = rule.condition.min_turnover
+            if turnover_min is not None:
+                turnover = quote_turnover(quote)
+                if turnover is None or turnover <= turnover_min:
+                    continue
             if peak <= trough:
                 continue
             lift = quote.change_pct - trough
@@ -2908,6 +2962,7 @@ class MonitorEngine:
             return []
         day = now_et().date().isoformat()
         matched: list[Quote] = []
+        turnover_min = rule.condition.min_turnover
         for quote in found:
             if quote.change_pct is None or quote.change_pct <= rule.condition.value:
                 continue
@@ -2915,6 +2970,10 @@ class MonitorEngine:
                 quote.volume is None or quote.volume <= rule.condition.min_volume
             ):
                 continue
+            if turnover_min is not None:
+                turnover = quote_turnover(quote)
+                if turnover is None or turnover <= turnover_min:
+                    continue
             peak_touch = regular_touch_change_pct(
                 change_pct=quote.change_pct,
                 high=quote.daily_high,
@@ -3947,6 +4006,8 @@ class MonitorEngine:
         # Weekends + exchange holidays: no half-hour / interval boards.
         if not is_trading_day(self.market):
             return
+        if session_open_window(now_et()):
+            return
         slot = _board_slot_for_rule(rule)
         if slot is None or self.moomoo is None:
             return
@@ -3959,6 +4020,7 @@ class MonitorEngine:
         if self._board_retry_at is not None and now < self._board_retry_at:
             return
         min_volume = _board_min_volume(rule, slot)
+        min_turnover = _board_min_turnover(rule, slot)
         peak_board = _is_peak_top_board(rule)
         fade_board = _is_peak_fade_board(rule)
         day_pool_board = _is_day_pool_board(rule)
@@ -3966,9 +4028,13 @@ class MonitorEngine:
         try:
             if _is_touched_leaderboard(rule):
                 if kind is ConditionType.REGULAR_GAIN:
-                    leaders = await self._touched_regular_fade_leaders(rule, min_volume)
+                    leaders = await self._touched_regular_fade_leaders(
+                        rule, min_volume, min_turnover
+                    )
                 else:
-                    leaders = await self._touched_afterhours_leaders(rule, min_volume)
+                    leaders = await self._touched_afterhours_leaders(
+                        rule, min_volume, min_turnover
+                    )
             elif day_pool_board:
                 leaders = await self._day_pool_session_leaders(rule, min_volume)
             elif kind is ConditionType.AFTERHOURS_GAIN:
@@ -4188,7 +4254,10 @@ class MonitorEngine:
         return self.store.session_symbols(day, afterhours_touch_session(minimum))
 
     async def _touched_afterhours_leaders(
-        self, rule: Rule, min_volume: float | None
+        self,
+        rule: Rule,
+        min_volume: float | None,
+        min_turnover: float | None = None,
     ) -> list[Quote]:
         """Top N by current AH gain among names that once hit the touch thresholds."""
         # halt-or-5d-boost style board: same match as singles, then rank by AH gain.
@@ -4201,10 +4270,16 @@ class MonitorEngine:
             and rule.condition.min_fade_from_high is None
         ):
             board_rule = rule
-            if min_volume != rule.condition.min_volume:
+            if (
+                min_volume != rule.condition.min_volume
+                or min_turnover != rule.condition.min_turnover
+            ):
                 board_rule = rule.model_copy(deep=True)
                 board_rule.condition.min_volume = (
                     None if min_volume is None else float(min_volume)
+                )
+                board_rule.condition.min_turnover = (
+                    None if min_turnover is None else float(min_turnover)
                 )
             matched = await self._match_halt_or_day(board_rule)
             matched.sort(
@@ -4243,6 +4318,7 @@ class MonitorEngine:
                 rule.condition.top_n or 5,
                 volume,
                 min_fade=rule.condition.min_fade_from_high,
+                min_turnover=min_turnover,
             )
         return afterhours_leaders(
             list(marks.values()),
@@ -4252,7 +4328,10 @@ class MonitorEngine:
         )
 
     async def _touched_regular_fade_leaders(
-        self, rule: Rule, min_volume: float | None
+        self,
+        rule: Rule,
+        min_volume: float | None,
+        min_turnover: float | None = None,
     ) -> list[Quote]:
         """Top N by peak−current among halt / day-touch names in the regular session."""
         client = self._trend_moomoo or self.moomoo
@@ -4293,6 +4372,7 @@ class MonitorEngine:
             rule.condition.top_n or 5,
             volume,
             min_fade=rule.condition.min_fade_from_high,
+            min_turnover=min_turnover,
         )
 
     @staticmethod
@@ -4302,6 +4382,7 @@ class MonitorEngine:
         min_volume: int | None = None,
         min_change: float | None = None,
         min_fade: float | None = None,
+        min_turnover: float | None = None,
     ) -> list[Quote]:
         """Rank by peak − current giveback, largest first."""
         ready: list[Quote] = []
@@ -4317,6 +4398,10 @@ class MonitorEngine:
                 continue
             if min_volume is not None and (quote.volume is None or quote.volume <= min_volume):
                 continue
+            if min_turnover is not None:
+                turnover = quote_turnover(quote)
+                if turnover is None or turnover <= min_turnover:
+                    continue
             ready.append(quote)
         ready.sort(
             key=lambda item: peak_fade_score(item.session_high_pct, item.change_pct),
@@ -4834,6 +4919,13 @@ class MonitorEngine:
         skip_important: bool = False,
         skip_confirm: bool = False,
     ) -> Alert | None:
+        if session_open_window(now_et()):
+            logger.info(
+                "Rule %s matched %s but session open window — skip alert/THS",
+                rule.id,
+                quote.symbol,
+            )
+            return None
         key = cooldown_key or rule.id
         if not skip_confirm and self._blocked_by_confirm_delay(rule, quote, state, key):
             return None
@@ -5058,10 +5150,17 @@ class MonitorEngine:
         pin_symbols: list[str] | None = None,
         ths_group: str | None = None,
     ) -> None:
+        if session_open_window(now_et()):
+            return
         if not self.ths.configured:
             return
         # Fade boards rewrite every board_interval; skip when pin order is unchanged.
-        if board and _sorts_ths_by_peak_fade(rule):
+        # Halt/50% fade uses 实体涨幅 on the full pool — always re-rank (pin is not the order).
+        if (
+            board
+            and _sorts_ths_by_peak_fade(rule)
+            and not _sorts_ths_by_entity_change(rule)
+        ):
             order = tuple(
                 symbol.strip().upper()
                 for symbol in (pin_symbols or [])
@@ -5110,28 +5209,25 @@ class MonitorEngine:
             subgroup = self._halt_or_5d_ths_group(rule, quotes[0])
             if subgroup:
                 group = subgroup
-        # Regular halt/50% rebound singles → halt vs 50% subgroup (halt wins if both).
-        elif (
-            not board
-            and ths_group is None
-            and rule.id == "regular-halt50-rebound"
-            and quotes
-        ):
-            symbol = (
-                quotes[0].symbol
-                if isinstance(quotes[0], Quote)
-                else str(quotes[0])
-            )
-            halted = {
-                item.strip().upper()
-                for item in self.store.session_symbols(day, "upward_halt")
-            }
-            group = regular_halt50_rebound_ths_group(symbol, halted=halted)
         pin = (
             [symbol.strip().upper() for symbol in pin_symbols if symbol and str(symbol).strip()]
             if pin_symbols is not None
             else [symbol for symbol in symbols if symbol.strip()]
         )
+        # Regular halt/50% rebound singles → halt vs 50% subgroup (halt wins if both).
+        # Prefer the just-alerted pin; never use the sorted full-pool first name.
+        if (
+            not board
+            and ths_group is None
+            and rule.id == "regular-halt50-rebound"
+            and (pin or symbols)
+        ):
+            pick = pin[0] if pin else symbols[0]
+            halted = {
+                item.strip().upper()
+                for item in self.store.session_symbols(day, "upward_halt")
+            }
+            group = regular_halt50_rebound_ths_group(pick, halted=halted)
         important = self.load_config().important
         self.ths.set_important_group(important.ths_group)
         want_important = _wants_important_watchlist(important, rule, board=board)
@@ -5183,6 +5279,18 @@ class MonitorEngine:
                 if replace_board:
                     # Peak top-N: group is only the current leaders, ranked high→low.
                     ordered = list(pin)
+                elif _sorts_ths_by_entity_change(rule):
+                    # 盘中熔断/50% 回落·回升四组：实体涨幅 > 0，再按 (现价−开盘)/开盘 高→低.
+                    scores = await self._entity_changes(members)
+                    ordered = sorted(
+                        (
+                            symbol
+                            for symbol in members
+                            if scores.get(symbol, float("-inf")) > 0
+                        ),
+                        key=lambda symbol: scores.get(symbol, float("-inf")),
+                        reverse=True,
+                    )
                 elif _sorts_ths_by_peak_fade(rule):
                     peaks = self.store.peak_gains(day)
                     closes = await self._regular_close_changes(members)
@@ -5245,8 +5353,8 @@ class MonitorEngine:
                         ),
                         reverse=True,
                     )
-                # Just-alerted names (including repeats) stay at the top of the rule group.
-                if not replace_board:
+                # Just-alerted names stay at the top — except entity-sorted halt/50% groups.
+                if not replace_board and not _sorts_ths_by_entity_change(rule):
                     alerted = {symbol for symbol in pin if symbol}
                     if alerted:
                         ordered = [s for s in ordered if s in alerted] + [
@@ -5292,6 +5400,17 @@ class MonitorEngine:
         else:
             found = await client.snapshots(symbols)
         return {symbol: quote.change_pct for symbol, quote in (found or {}).items()}
+
+    async def _entity_changes(self, symbols: list[str]) -> dict[str, float]:
+        """Tonghuashun 实体涨幅% for regular-session group sorting."""
+        client = self._trend_moomoo or self.moomoo
+        if client is None or not symbols:
+            return {}
+        found = await client.snapshots(symbols)
+        return {
+            symbol: entity_change_pct(quote.price, quote.daily_open)
+            for symbol, quote in (found or {}).items()
+        }
 
     async def _regular_close_changes(self, symbols: list[str]) -> dict[str, float | None]:
         """Regular-session close change % for after-hours 同花顺 fade sorting."""

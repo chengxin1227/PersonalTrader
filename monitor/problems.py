@@ -48,7 +48,8 @@ def problem_notice(text: str) -> tuple[str, str, str] | None:
             body = f"{body}{detail}"
         return key, "OpenD 超限", body
     if lowered.startswith("tonghuashun add failed"):
-        # Timeouts share one key so the latch can remind at most every remind_seconds.
+        # Timeouts / 修改失败 share one key so a 5‑minute board rewrite cannot spam
+        # a new Pushover every slot when the symbol list only shuffles slightly.
         if any(
             part in lowered
             for part in ("timed out", "timeout", "handshake", "temporarily")
@@ -57,6 +58,12 @@ def problem_notice(text: str) -> tuple[str, str, str] | None:
                 "error:tonghuashun:timeout",
                 "加自选超时",
                 "同花顺加自选超时（网络或握手）。",
+            )
+        if "修改失败" in raw:
+            return (
+                "error:tonghuashun:modify",
+                "加自选失败",
+                "同花顺加自选失败（修改失败）。",
             )
         symbols = _ths_fail_symbols(raw)
         if symbols:

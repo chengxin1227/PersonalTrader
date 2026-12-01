@@ -399,8 +399,53 @@ def test_peak_fade_score_ranks_bigger_givebacks_first():
     assert peak_fade_score(None, 40.0) == float("-inf")
     assert peak_fade_score(120.0, None) == float("-inf")
     names = ["KEEP", "FADE", "MID"]
-    scores = {"FADE": peak_fade_score(150.0, 20.0), "MID": peak_fade_score(100.0, 60.0), "KEEP": peak_fade_score(85.0, 82.0)}
+    scores = {
+        "FADE": peak_fade_score(150.0, 20.0),
+        "MID": peak_fade_score(100.0, 60.0),
+        "KEEP": peak_fade_score(85.0, 82.0),
+    }
     assert sorted(names, key=lambda s: scores[s], reverse=True) == ["FADE", "MID", "KEEP"]
+
+
+def test_entity_change_pct_matches_tonghuashun():
+    from monitor.engine import _sorts_ths_by_entity_change, entity_change_pct
+    from monitor.models import Condition, ConditionType, Rule
+
+    # (10 − 8) / 8 × 100 = 25%
+    assert entity_change_pct(10.0, 8.0) == 25.0
+    assert entity_change_pct(7.0, 8.0) == -12.5
+    assert entity_change_pct(10.0, None) == float("-inf")
+    assert entity_change_pct(None, 8.0) == float("-inf")
+    fade = Rule(
+        id="regular-halt50-fade-board",
+        name="fade",
+        symbol="*",
+        condition=Condition(type=ConditionType.REGULAR_GAIN, value=0, top_n=50),
+    )
+    rebound = Rule(
+        id="regular-halt50-rebound",
+        name="rebound",
+        symbol="*",
+        condition=Condition(type=ConditionType.REGULAR_GAIN, value=0),
+    )
+    other = Rule(
+        id="regular-5d100-board",
+        name="other",
+        symbol="*",
+        condition=Condition(type=ConditionType.REGULAR_GAIN, value=0, top_n=50),
+    )
+    assert _sorts_ths_by_entity_change(fade)
+    assert _sorts_ths_by_entity_change(rebound)
+    assert not _sorts_ths_by_entity_change(other)
+    # Groups keep only 实体涨幅 > 0, ranked high→low.
+    members = ["UP", "FLAT", "DOWN"]
+    scores = {"UP": 5.0, "FLAT": 0.0, "DOWN": -3.0}
+    kept = sorted(
+        (symbol for symbol in members if scores.get(symbol, float("-inf")) > 0),
+        key=lambda symbol: scores.get(symbol, float("-inf")),
+        reverse=True,
+    )
+    assert kept == ["UP"]
 
 
 def test_ah50_matches_sort_by_fade_descending():
@@ -934,6 +979,43 @@ def test_fade_leaders_rank_by_giveback():
     assert [quote.symbol for quote in ordered] == ["BIG", "MID", "SMALL"]
 
 
+def test_fade_leaders_require_min_turnover():
+    from monitor.engine import MonitorEngine
+
+    thick = _quote(symbol="THICK", price=10.0, prev_close=5.0, volume=600_000)
+    thin = _quote(symbol="THIN$", price=10.0, prev_close=5.0, volume=400_000)
+    thick.change_pct = 40.0
+    thick.session_high_pct = 80.0
+    thin.change_pct = 30.0
+    thin.session_high_pct = 90.0
+    # $10 × 600k = $6M clears $5M; $10 × 400k = $4M does not.
+    ordered = MonitorEngine._fade_leaders(
+        [thick, thin], limit=10, min_fade=0, min_turnover=5_000_000
+    )
+    assert [quote.symbol for quote in ordered] == ["THICK"]
+
+
+def test_reject_low_turnover():
+    from monitor.rules import _reject_low_turnover, quote_turnover
+
+    rule = Rule(
+        id="regular-near-peak-35",
+        name="near peak",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.REGULAR_GAIN,
+            value=35,
+            min_turnover=5_000_000,
+        ),
+    )
+    thin = _quote(price=10.0, prev_close=7.0, volume=400_000)  # $4M
+    thick = _quote(price=10.0, prev_close=7.0, volume=600_000)  # $6M
+    assert quote_turnover(thin) == 4_000_000.0
+    assert quote_turnover(thick) == 6_000_000.0
+    assert _reject_low_turnover(rule, thin) is not None
+    assert _reject_low_turnover(rule, thick) is None
+
+
 def test_peak_fade_board_is_not_a_single_fade_rule():
     from monitor.engine import (
         MonitorEngine,
@@ -992,6 +1074,7 @@ def test_peak_rebound_rule_classifier():
         _is_peak_fade_board,
         _is_peak_fade_rule,
         _is_peak_rebound_rule,
+        _sorts_ths_by_peak_fade,
     )
     from monitor.rules import (
         REGULAR_HALT50_REBOUND_THS_50,
@@ -1016,6 +1099,7 @@ def test_peak_rebound_rule_classifier():
     assert _is_peak_rebound_rule(rule)
     assert not _is_peak_fade_rule(rule)
     assert not _is_peak_fade_board(rule)
+    assert not _sorts_ths_by_peak_fade(rule)
     assert MonitorEngine._ths_group_names_for_rule(rule) == list(
         regular_halt50_rebound_ths_groups()
     )
@@ -1199,7 +1283,7 @@ def test_near_peak_rule_classifier():
             value=35,
             max_fade_from_high=10,
             late_session_hours=3.75,
-            min_volume=10_000,
+            min_turnover=5_000_000,
         ),
     )
     assert _is_near_peak_rule(rule)

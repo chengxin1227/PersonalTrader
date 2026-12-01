@@ -89,3 +89,15 @@ def test_tonghuashun_add_failure_includes_symbols():
     assert notice[0] == "error:tonghuashun:PEPG"
     assert notice[1] == "加自选失败 PEPG"
     assert notice[2] == "同花顺加自选失败：PEPG。"
+
+
+def test_tonghuashun_modify_failure_shares_one_notice_key():
+    a = problem_notice(
+        "Tonghuashun add failed for GLXG, CIRC: 同花顺加自选失败: 修改失败"
+    )
+    b = problem_notice(
+        "Tonghuashun add failed for BGL, YRD, APUS: 同花顺加自选失败: 修改失败"
+    )
+    assert a is not None and b is not None
+    assert a[0] == b[0] == "error:tonghuashun:modify"
+    assert a[1] == "加自选失败"

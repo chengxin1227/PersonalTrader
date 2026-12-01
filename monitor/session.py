@@ -171,16 +171,38 @@ class CheckReminder:
 CHECK_REMINDERS: tuple[CheckReminder, ...] = ()
 
 
+def session_open_window(
+    moment: datetime | None = None,
+    minutes: int = 15,
+) -> bool:
+    """True during the first ``minutes`` of 盘前 / 盘中 / 盘后.
+
+    Premarket from 04:00, regular from 09:30, after-hours from 16:00 ET.
+    """
+    current = now_et(moment)
+    if not _is_session_calendar_day(current.date()):
+        return False
+    if is_premarket(current):
+        start_at = PREMARKET_START
+    elif is_regular_session(current):
+        start_at = REGULAR_START
+    elif is_afterhours(current):
+        start_at = AFTERHOURS_START
+    else:
+        return False
+    start = datetime.combine(current.date(), start_at, tzinfo=current.tzinfo)
+    return start <= current < start + timedelta(minutes=minutes)
+
+
 def afterhours_open_window(
     moment: datetime | None = None,
     minutes: int = 15,
 ) -> bool:
     """True during the first ``minutes`` of the after-hours session (from 16:00 ET)."""
     current = now_et(moment)
-    if current.weekday() >= 5 or not is_afterhours(current):
+    if not is_afterhours(current):
         return False
-    start = datetime.combine(current.date(), AFTERHOURS_START, tzinfo=current.tzinfo)
-    return start <= current < start + timedelta(minutes=minutes)
+    return session_open_window(current, minutes=minutes)
 
 
 def session_late_window(
@@ -249,6 +271,8 @@ def due_check_reminders(
 
 
 def check_reminder_text(label: str, names: list[str]) -> str:
+    if not names:
+        return label
     joined = names[0] if len(names) == 1 else "和".join(names)
     return f"{label}，请检查{joined}"
 

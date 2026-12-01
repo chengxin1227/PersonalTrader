@@ -266,6 +266,15 @@ def _reject_without_earlier_spike(rule: Rule, quote: Quote, session_name: str) -
     return None
 
 
+def quote_turnover(quote: Quote) -> float | None:
+    """Session dollar volume ≈ price × share volume."""
+    if quote.price is None or quote.volume is None:
+        return None
+    if quote.price <= 0 or quote.volume < 0:
+        return None
+    return float(quote.price) * float(quote.volume)
+
+
 def _reject_low_volume(rule: Rule, quote: Quote) -> RuleEvaluation | None:
     minimum = rule.condition.min_volume
     if minimum is None:
@@ -274,6 +283,19 @@ def _reject_low_volume(rule: Rule, quote: Quote) -> RuleEvaluation | None:
     if volume is None or volume <= minimum:
         shown = volume if volume is not None else 0
         return RuleEvaluation(matched=False, reason=f"volume {shown:g} <= {minimum:g}")
+    return None
+
+
+def _reject_low_turnover(rule: Rule, quote: Quote) -> RuleEvaluation | None:
+    minimum = rule.condition.min_turnover
+    if minimum is None:
+        return None
+    turnover = quote_turnover(quote)
+    if turnover is None or turnover <= minimum:
+        shown = turnover if turnover is not None else 0
+        return RuleEvaluation(
+            matched=False, reason=f"turnover ${shown:,.0f} <= ${minimum:,.0f}"
+        )
     return None
 
 
@@ -364,6 +386,9 @@ def evaluate_last_hour_scan(
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
         return low_volume
+    low_turnover = _reject_low_turnover(rule, quote)
+    if low_turnover is not None:
+        return low_turnover
     return _finish_with_market_cap(
         rule,
         market_cap,
@@ -412,6 +437,9 @@ def evaluate_premarket_scan(
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
         return low_volume
+    low_turnover = _reject_low_turnover(rule, quote)
+    if low_turnover is not None:
+        return low_turnover
     if tiered_day:
         reject = _reject_without_halt_or_day_tier(
             rule,
@@ -550,6 +578,9 @@ def evaluate_regular_day_scan(
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
         return low_volume
+    low_turnover = _reject_low_turnover(rule, quote)
+    if low_turnover is not None:
+        return low_turnover
     if tiered_day:
         reject = _reject_without_halt_or_day_tier(
             rule,
@@ -591,6 +622,9 @@ def evaluate_regular_peak_fade(
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
         return low_volume
+    low_turnover = _reject_low_turnover(rule, quote)
+    if low_turnover is not None:
+        return low_turnover
     peak = quote.session_high_pct
     fade_pp = (peak - quote.change_pct) if peak is not None else 0.0
     session_text = (
@@ -700,6 +734,9 @@ def evaluate_afterhours_scan(
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
         return low_volume
+    low_turnover = _reject_low_turnover(rule, quote)
+    if low_turnover is not None:
+        return low_turnover
     regular_volume_min = rule.condition.min_regular_volume
     if regular_volume_min is not None:
         regular_volume = quote.regular_volume
@@ -804,6 +841,9 @@ def evaluate_stable_afterhours(
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
         return low_volume
+    low_turnover = _reject_low_turnover(rule, quote)
+    if low_turnover is not None:
+        return low_turnover
     if not cap_filtered and (
         rule.condition.max_market_cap is not None or rule.condition.min_market_cap is not None
     ):

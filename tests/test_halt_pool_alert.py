@@ -90,7 +90,10 @@ def test_pool_entry_alert_does_not_block_afterhours_single(tmp_path):
 
     async def run() -> None:
         t0 = datetime(2026, 11, 11, 15, 0, tzinfo=timezone.utc)
-        with patch("monitor.store._now", return_value=t0):
+        with (
+            patch("monitor.store._now", return_value=t0),
+            patch("monitor.engine.now_et", return_value=t0),
+        ):
             await engine._emit_halt_or_day_pool_entries(rule, [quote])
         assert delivered == ["AIOK"]
         state = store.load_state()
@@ -107,7 +110,10 @@ def test_pool_entry_alert_does_not_block_afterhours_single(tmp_path):
             session_circuit_breaker=True,
         )
         later = t0 + timedelta(minutes=1)
-        with patch("monitor.store._now", return_value=later):
+        with (
+            patch("monitor.store._now", return_value=later),
+            patch("monitor.engine.now_et", return_value=later),
+        ):
             first = await engine._fire_alert(
                 rule,
                 ah,
@@ -121,7 +127,10 @@ def test_pool_entry_alert_does_not_block_afterhours_single(tmp_path):
         assert arm_key in state["confirm_armed"]
         assert "confirm:Halt-boost:AIOK" not in state["confirm_armed"]
 
-        with patch("monitor.store._now", return_value=later):
+        with (
+            patch("monitor.store._now", return_value=later),
+            patch("monitor.engine.now_et", return_value=later),
+        ):
             again = await engine._fire_alert(
                 rule,
                 ah,
@@ -142,7 +151,11 @@ def test_pool_entry_alert_does_not_block_afterhours_single(tmp_path):
             volume=200_000,
             updated_at=datetime.now(timezone.utc),
         )
-        with patch("monitor.store._now", return_value=later + timedelta(seconds=6)):
+        soft_at = later + timedelta(seconds=6)
+        with (
+            patch("monitor.store._now", return_value=soft_at),
+            patch("monitor.engine.now_et", return_value=soft_at),
+        ):
             alert = await engine._fire_alert(
                 rule,
                 soft,
@@ -155,7 +168,11 @@ def test_pool_entry_alert_does_not_block_afterhours_single(tmp_path):
         store.save_state(state)
 
         # Pool entry cooldown still blocks a second pool push.
-        with patch("monitor.store._now", return_value=later + timedelta(minutes=2)):
+        pool_at = later + timedelta(minutes=2)
+        with (
+            patch("monitor.store._now", return_value=pool_at),
+            patch("monitor.engine.now_et", return_value=pool_at),
+        ):
             await engine._emit_halt_or_day_pool_entries(rule, [quote])
         assert delivered == ["AIOK", "AIOK"]
 
@@ -432,25 +449,28 @@ def test_confirm_arm_is_rule_scoped_not_shared_notify(tmp_path):
 
     async def run() -> None:
         live = store.load_state()
-        first = await engine._fire_alert(
-            regular,
-            quote,
-            live,
-            extra=None,
-            cooldown_key="Halt-boost:盘中:ABC",
-        )
+        midday = datetime(2026, 11, 11, 17, 0, tzinfo=timezone.utc)  # 12:00 ET
+        with patch("monitor.engine.now_et", return_value=midday):
+            first = await engine._fire_alert(
+                regular,
+                quote,
+                live,
+                extra=None,
+                cooldown_key="Halt-boost:盘中:ABC",
+            )
         assert first is None
         assert "confirm:regular-halt-or-5d-boost:ABC" in live["confirm_armed"]
         assert "confirm:Halt-boost:ABC" not in live["confirm_armed"]
 
         # Premarket keeps its own arm clock.
-        prem = await engine._fire_alert(
-            premarket,
-            quote,
-            live,
-            extra=None,
-            cooldown_key="Halt-boost:盘前:ABC",
-        )
+        with patch("monitor.engine.now_et", return_value=midday):
+            prem = await engine._fire_alert(
+                premarket,
+                quote,
+                live,
+                extra=None,
+                cooldown_key="Halt-boost:盘前:ABC",
+            )
         assert prem is None
         assert "confirm:premarket-halt-or-5d-boost:ABC" in live["confirm_armed"]
 
@@ -835,5 +855,258 @@ def test_fire_alert_uses_trigger_as_pushover_label(tmp_path):
         assert delivered[0].message.index("+12.5%") < delivered[0].message.index(
             "今日盘中一度涨超50%后续超10%"
         )
+
+    asyncio.run(run())
+
+
+def test_regular_include_circuit_breaker_drives_halt_record(tmp_path):
+    """Fade/rebound-only config (no require_circuit_breaker) still runs Halt check."""
+    fade = Rule(
+        id="regular-halt50-fade-board",
+        name="盘中熔断或50%回落的股票",
+        symbol="*",
+        enabled=True,
+        condition=Condition(
+            type=ConditionType.REGULAR_GAIN,
+            value=0,
+            top_n=50,
+            board_interval_minutes=5,
+            min_regular_touch=50,
+            include_circuit_breaker=True,
+            min_fade_from_high=0,
+            min_market_cap=1_000_000,
+            max_market_cap=1_000_000_000,
+            min_volume=10_000,
+        ),
+    )
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = Store(tmp_path)
+    engine.market = None
+    engine.moomoo = object()
+    engine._running = True
+    engine._breaker_checked_at = None
+    engine.load_config = lambda force=False: type(  # type: ignore[method-assign]
+        "Cfg",
+        (),
+        {
+            "rules": [fade],
+            "important": type(
+                "Imp",
+                (),
+                {"reminders": [], "high_priority_rule_ids": [], "watchlist": None},
+            )(),
+        },
+    )()
+    engine._maybe_send_check_reminders = AsyncMock()
+    engine._run_watched_symbols = AsyncMock()
+    engine._record_day_gains = AsyncMock()
+    engine._maybe_send_leaderboard = AsyncMock()
+    engine._note_opend_ok = lambda: None
+    engine._note_opend_failure = AsyncMock()
+    engine._note_problem = AsyncMock()
+    recorded: list[str] = []
+
+    async def record(rule: Rule) -> list:
+        recorded.append(rule.id)
+        engine._running = False
+        return []
+
+    engine._record_circuit_breakers = record  # type: ignore[method-assign]
+    engine._emit_halt_or_day_pool_entries = AsyncMock()
+
+    async def run() -> None:
+        with (
+            patch("monitor.engine.is_trading_day", return_value=True),
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.is_afterhours", return_value=False),
+            patch("monitor.engine.is_premarket", return_value=False),
+            patch("monitor.engine.regular_close_approach", return_value=False),
+            patch("monitor.engine.asyncio.sleep", AsyncMock()),
+        ):
+            await engine._regular_scan_loop()
+
+    asyncio.run(run())
+    assert recorded == ["regular-halt50-fade-board"]
+
+
+def test_match_saved_day_excludes_ceiling_floor(tmp_path):
+    """max_recent_day_change drops names that also hit the upper floor (e.g. 100%)."""
+    store = Store(tmp_path)
+    # HIT50: only 50% bucket. HIT100: both 50 and 100 (should be excluded by ceiling).
+    store.note_day_gains("2026-11-17", 50, ["HIT50", "HIT100"])
+    store.note_day_gains("2026-11-17", 100, ["HIT100"])
+
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.moomoo = object()
+    engine._trend_moomoo = None
+    engine.verbose = False
+    engine._scan_log = {}
+
+    rule = Rule(
+        id="regular-5d50to100-10",
+        name="过去5日涨50%到100%且涨幅超10%的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.REGULAR_GAIN,
+            value=10,
+            min_market_cap=1_000_000,
+            max_market_cap=1_000_000_000,
+            min_volume=10_000,
+            min_recent_day_change=50,
+            max_recent_day_change=100,
+            recent_day_count=5,
+        ),
+    )
+    marks = {
+        "HIT50": Quote(
+            symbol="HIT50",
+            price=2.0,
+            change_pct=12.0,
+            volume=20_000,
+            updated_at=datetime.now(timezone.utc),
+        ),
+        "HIT100": Quote(
+            symbol="HIT100",
+            price=3.0,
+            change_pct=12.0,
+            volume=20_000,
+            updated_at=datetime.now(timezone.utc),
+        ),
+    }
+
+    async def run() -> None:
+        engine._moomoo_snapshots = AsyncMock(return_value=marks)  # type: ignore[method-assign]
+        with patch("monitor.engine.now_et") as now:
+            now.return_value = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
+            with patch(
+                "monitor.engine.recent_trading_days",
+                return_value=[
+                    "2026-11-17",
+                    "2026-11-16",
+                    "2026-11-15",
+                    "2026-11-14",
+                    "2026-11-13",
+                ],
+            ):
+                matched = await engine._match_saved_day(rule)
+        assert {quote.symbol for quote in matched} == {"HIT50"}
+
+    asyncio.run(run())
+
+
+def test_session_open_window_skips_alert_and_ths(tmp_path):
+    """First 15m of 盘前/盘中/盘后: no Slack/Pushover and no Tonghuashun write."""
+    from zoneinfo import ZoneInfo
+
+    from monitor.engine import _alert_cooldown_key
+    from monitor.session import session_open_window
+
+    ET = ZoneInfo("America/New_York")
+    store = Store(tmp_path)
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine._lock = asyncio.Lock()
+    engine._symbol_alert_lock = asyncio.Lock()
+    engine.moomoo = None
+    engine.slack = None
+    engine.pushover = None
+    engine.ths = type("THS", (), {"configured": True})()
+    engine.routes = type(
+        "Routes",
+        (),
+        {
+            "slack_url": lambda self, _notify=None: "",
+            "pushover_token": lambda self, _notify=None: None,
+            "session_pushover_token": lambda self, _session=None: None,
+        },
+    )()
+    engine.last_error = None
+    engine._ths_tasks = set()
+    engine._ths_last_board_order = {}
+    engine._cached_config = type(
+        "Cfg",
+        (),
+        {
+            "important": type(
+                "Important",
+                (),
+                {"high_priority_rule_ids": [], "watchlist": None, "watched_symbols": None},
+            )()
+        },
+    )()
+    engine._config_loaded_at = datetime.now(timezone.utc)
+    delivered: list[str] = []
+    ths_calls: list[str] = []
+
+    async def _deliver(alert, **_kwargs) -> None:
+        delivered.append(alert.symbol)
+
+    engine._deliver = _deliver  # type: ignore[method-assign]
+    engine._fill_prior_session = AsyncMock()
+
+    def _add(rule, quotes, **_kwargs) -> None:
+        if session_open_window():
+            return
+        ths_calls.append(rule.id)
+
+    engine._add_to_tonghuashun = _add  # type: ignore[method-assign]
+
+    rule = Rule(
+        id="regular-5d50to100-10",
+        name="过去5日涨50%到100%且涨幅超10%的股票",
+        symbol="*",
+        once_per_session=True,
+        notify="Past-5d-50",
+        condition=Condition(
+            type=ConditionType.REGULAR_GAIN,
+            value=10,
+            min_recent_day_change=50,
+            max_recent_day_change=100,
+            recent_day_count=5,
+        ),
+    )
+    quote = Quote(
+        symbol="OPEN",
+        company="Open Co",
+        price=2.0,
+        change_pct=12.0,
+        volume=20_000,
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    async def run() -> None:
+        state = store.load_state()
+        open_at = datetime(2026, 10, 15, 9, 35, tzinfo=ET)
+        with patch("monitor.engine.now_et", return_value=open_at), patch(
+            "monitor.store._now", return_value=open_at
+        ), patch("monitor.session.now_et", return_value=open_at):
+            muted = await engine._fire_alert(
+                rule,
+                quote,
+                state,
+                extra=None,
+                cooldown_key=_alert_cooldown_key(rule, quote.symbol),
+            )
+            engine._add_to_tonghuashun(rule, [quote])
+        assert muted is None
+        assert delivered == []
+        assert ths_calls == []
+        assert store.last_fired_at(state, _alert_cooldown_key(rule, quote.symbol)) is None
+
+        later = datetime(2026, 10, 15, 9, 50, tzinfo=ET)
+        with patch("monitor.engine.now_et", return_value=later), patch(
+            "monitor.store._now", return_value=later
+        ), patch("monitor.session.now_et", return_value=later):
+            fired = await engine._fire_alert(
+                rule,
+                quote,
+                state,
+                extra=None,
+                cooldown_key=_alert_cooldown_key(rule, quote.symbol),
+            )
+        assert fired is not None
+        assert delivered == ["OPEN"]
+        assert "regular-5d50to100-10" in ths_calls
 
     asyncio.run(run())

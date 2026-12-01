@@ -25,6 +25,8 @@ _LOGIN_AGENT = "同花顺/7.0.10 CFNetwork/1333.0.4 Darwin/21.5.0".encode("utf-8
 _API_AGENT = "hevo"
 _GROUP_AGENT = "Hexin_Gphone/11.28.03 (Royal Flush) okhttp/3.14.9"
 _SESSION_SECONDS = 12 * 60 * 60
+# Most common US market id in our cache when 自选 add/del cannot resolve a code.
+_DEFAULT_US_MARKET = "186"
 # Session keys → 今日盘前/盘中/盘后分组. Tags track which session added each symbol.
 # Singles also go to 今日自选 (cleared once per ET day). 我的自选 is unused.
 _SESSION_WATCHLIST_GROUP = {
@@ -365,12 +367,26 @@ class TonghuashunClient:
         market = next((m for code, m in items if code.upper() == symbol), "")
         if not market:
             # Only the default 自选股 list resolves a bare code. Add, read id, then remove.
-            self._modify(http, "add", symbol)
-            _version, items = self._query(http)
-            market = next((m for code, m in items if code.upper() == symbol), "")
-            self._modify(http, "del", symbol)
+            # When modify is blocked (errorMsg 修改失败), fall back to the common US id so
+            # board refreshes still write instead of failing the whole group every few minutes.
+            try:
+                self._modify(http, "add", symbol)
+                _version, items = self._query(http)
+                market = next((m for code, m in items if code.upper() == symbol), "")
+                try:
+                    self._modify(http, "del", symbol)
+                except TonghuashunError:
+                    pass
+            except TonghuashunError as exc:
+                logger.warning("同花顺 market lookup via 自选 failed for %s: %s", symbol, exc)
+                market = ""
         if not market:
-            raise TonghuashunError(f"同花顺找不到 {symbol}")
+            # 186 is the most common US code in our cache (NASDAQ-heavy); wrong id still
+            # usually displays, while aborting the board rewrite spam-alerts every slot.
+            market = _DEFAULT_US_MARKET
+            logger.warning(
+                "同花顺 using fallback market %s for %s", market, symbol
+            )
         known[symbol] = market
         self._markets_path.write_text(json.dumps(known, indent=2, sort_keys=True), encoding="utf-8")
         return market

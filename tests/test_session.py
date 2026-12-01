@@ -121,6 +121,29 @@ def test_check_reminders_fire_once_inside_a_three_minute_window():
     assert not afterhours_open_window(datetime(2026, 10, 15, 15, 59, tzinfo=ET), minutes=15)
 
 
+def test_session_open_window_covers_premarket_regular_afterhours():
+    from monitor.session import session_open_window
+
+    # Premarket 04:00–04:15
+    assert session_open_window(datetime(2026, 10, 15, 4, 0, tzinfo=ET), minutes=15)
+    assert session_open_window(datetime(2026, 10, 15, 4, 14, 59, tzinfo=ET), minutes=15)
+    assert not session_open_window(datetime(2026, 10, 15, 4, 15, tzinfo=ET), minutes=15)
+    # Regular 09:30–09:45
+    assert session_open_window(datetime(2026, 10, 15, 9, 30, tzinfo=ET), minutes=15)
+    assert session_open_window(datetime(2026, 10, 15, 9, 44, 59, tzinfo=ET), minutes=15)
+    assert not session_open_window(datetime(2026, 10, 15, 9, 45, tzinfo=ET), minutes=15)
+    # After-hours 16:00–16:15
+    assert session_open_window(datetime(2026, 10, 15, 16, 0, tzinfo=ET), minutes=15)
+    assert not session_open_window(datetime(2026, 10, 15, 16, 15, tzinfo=ET), minutes=15)
+    # Outside sessions / weekend
+    assert not session_open_window(datetime(2026, 10, 15, 12, 0, tzinfo=ET), minutes=15)
+    assert not session_open_window(datetime(2026, 10, 17, 9, 30, tzinfo=ET), minutes=15)
+
+
+def test_check_reminder_text_plain_label_when_no_rules():
+    assert check_reminder_text("准备买入", []) == "准备买入"
+
+
 def test_check_reminder_text_names_the_lists_to_review():
     assert (
         check_reminder_text(

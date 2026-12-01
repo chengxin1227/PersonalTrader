@@ -67,7 +67,8 @@ def _engine(tmp_path) -> tuple[MonitorEngine, list[str], Store]:
 def test_claim_symbol_coalesce_alert_blocks_other_rules_briefly(tmp_path):
     store = Store(tmp_path)
     state = store.load_state()
-    now = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
+    # 04:30 ET — after premarket open mute (04:00–04:15).
+    now = datetime(2026, 11, 11, 9, 30, tzinfo=timezone.utc)
     assert (
         store.claim_symbol_coalesce_alert(
             state, symbol="nft", rule_id="premarket-day25-10", now=now
@@ -115,7 +116,7 @@ def test_same_symbol_simultaneous_multi_rule_sends_one_notify(tmp_path):
         volume=50_000,
         updated_at=datetime.now(timezone.utc),
     )
-    moment = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
+    moment = datetime(2026, 11, 11, 9, 30, tzinfo=timezone.utc)
 
     async def run() -> None:
         with (
@@ -177,7 +178,7 @@ def test_later_separate_rule_still_notifies(tmp_path):
         volume=50_000,
         updated_at=datetime.now(timezone.utc),
     )
-    first_at = datetime(2026, 11, 11, 9, 0, tzinfo=timezone.utc)
+    first_at = datetime(2026, 11, 11, 9, 30, tzinfo=timezone.utc)
     later = first_at + timedelta(seconds=6)
 
     async def run() -> None:

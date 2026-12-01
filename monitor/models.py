@@ -37,6 +37,8 @@ class Condition(BaseModel):
     max_market_cap: Optional[float] = None
     min_market_cap: Optional[float] = None
     min_volume: Optional[float] = None
+    # Dollar volume floor (price × share volume), e.g. 5_000_000 = $5M 成交额.
+    min_turnover: Optional[float] = None
     min_regular_change: Optional[float] = None
     min_regular_volume: Optional[float] = None
     min_prior_change: Optional[float] = None
@@ -57,6 +59,8 @@ class Condition(BaseModel):
     min_afterhours_touch: Optional[float] = None
     min_regular_touch: Optional[float] = None
     min_recent_day_change: Optional[float] = None
+    # When set with min_recent_day_change: require min floor, exclude names that also hit this floor.
+    max_recent_day_change: Optional[float] = None
     day_gain_tiers: list[DayGainTier] = Field(default_factory=list)
     recent_day_count: int = Field(default=5, ge=1)
     intraday_touch: bool = False

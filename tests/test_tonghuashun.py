@@ -47,8 +47,10 @@ def test_shared_rule_group_names_from_live_rules():
     assert "熔断或5日盘后前5的股票" not in shared
     assert "熔断或5日盘后的股票" not in shared
     assert "熔断或5日盘前的股票" not in shared
-    # Past-5d 100% pool reuses one THS name across 盘前/盘中/盘后.
+    # Past-5d 100% pool / 5d100→5% / 5d50–100→10% alerts reuse one THS name across 盘前/盘中/盘后.
     assert "过去5日超100%的股票" in shared
+    assert "过去5日超100%且涨幅超5%的股票" in shared
+    assert "过去5日涨50%到100%且涨幅超10%的股票" in shared
 
 
 def test_sync_groups_keep_includes_session_and_important():
@@ -196,3 +198,10 @@ def test_add_failure_is_its_own_notice():
     assert named[0] == "error:tonghuashun:NFT OMH"
     assert named[1] == "加自选失败 NFT OMH"
     assert "NFT OMH" in named[2]
+
+    modify = problem_notice(
+        "Tonghuashun add failed for NFT, OMH: 同花顺加自选失败: 修改失败"
+    )
+    assert modify is not None
+    assert modify[0] == "error:tonghuashun:modify"
+    assert modify[1] == "加自选失败"

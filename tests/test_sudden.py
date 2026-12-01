@@ -418,7 +418,10 @@ def test_sudden_first_and_hold_both_add_important(tmp_path):
         state = store.load_state()
         # Legacy shared Sudden-10 arm must be cleared, not held.
         state["confirm_armed"]["confirm:Sudden-10:OLD"] = t0.isoformat()
-        with patch("monitor.store._now", return_value=t0):
+        with (
+            patch("monitor.store._now", return_value=t0),
+            patch("monitor.engine.now_et", return_value=t0),
+        ):
             await engine._emit_sudden_first_alerts(rule, [spike], state)
         assert delivered == ["SPIK"]
         assert ths_calls[-1]["important_symbols"] == ["SPIK"]
@@ -427,7 +430,10 @@ def test_sudden_first_and_hold_both_add_important(tmp_path):
         assert "Sudden-10:SPIK" not in state.get("last_fired", {})
 
         # Second spike while armed: no duplicate first alert.
-        with patch("monitor.store._now", return_value=t0 + timedelta(seconds=1)):
+        with (
+            patch("monitor.store._now", return_value=t0 + timedelta(seconds=1)),
+            patch("monitor.engine.now_et", return_value=t0 + timedelta(seconds=1)),
+        ):
             await engine._emit_sudden_first_alerts(rule, [spike], state)
         assert delivered == ["SPIK"]
 
@@ -436,7 +442,10 @@ def test_sudden_first_and_hold_both_add_important(tmp_path):
             return_value={"SPIK": spike}
         )
         engine._trend_moomoo = object()
-        with patch("monitor.store._now", return_value=t0 + timedelta(minutes=1)):
+        with (
+            patch("monitor.store._now", return_value=t0 + timedelta(minutes=1)),
+            patch("monitor.engine.now_et", return_value=t0 + timedelta(minutes=1)),
+        ):
             await engine._emit_sudden_hold_alerts(rule, state)
         assert delivered == ["SPIK"]
         assert arm_key in state["confirm_armed"]
@@ -450,7 +459,10 @@ def test_sudden_first_and_hold_both_add_important(tmp_path):
             updated_at=t0 + timedelta(minutes=11),
         )
         engine._sudden_session_quotes = AsyncMock(return_value={"SPIK": held})  # type: ignore[method-assign]
-        with patch("monitor.store._now", return_value=t0 + timedelta(minutes=11)):
+        with (
+            patch("monitor.store._now", return_value=t0 + timedelta(minutes=11)),
+            patch("monitor.engine.now_et", return_value=t0 + timedelta(minutes=11)),
+        ):
             await engine._emit_sudden_hold_alerts(rule, state)
         assert delivered == ["SPIK", "SPIK"]
         assert ths_calls[-1]["important_symbols"] == ["SPIK"]
@@ -461,7 +473,10 @@ def test_sudden_first_and_hold_both_add_important(tmp_path):
         # Regular rule must not consume afterhours arms (keys are rule-scoped).
         reg = _sudden_rule("regular")
         state["confirm_armed"][arm_key] = t0.isoformat()
-        with patch("monitor.store._now", return_value=t0 + timedelta(minutes=20)):
+        with (
+            patch("monitor.store._now", return_value=t0 + timedelta(minutes=20)),
+            patch("monitor.engine.now_et", return_value=t0 + timedelta(minutes=20)),
+        ):
             await engine._emit_sudden_hold_alerts(reg, state)
         assert delivered == ["SPIK", "SPIK"]
         assert arm_key in state["confirm_armed"]

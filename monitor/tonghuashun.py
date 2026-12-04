@@ -1135,11 +1135,12 @@ class TonghuashunClient:
         day: str,
         rule_names: list[str],
         shared_rule_names: list[str] | None = None,
+        daily_clear_names: list[str] | None = None,
     ) -> list[str]:
         """Clear this session's rule groups for the new ET day.
 
         Shared rule groups: drop the previous session's symbols when this session starts.
-        今日自选: full clear once per ET day.
+        今日自选 + ``daily_clear_names`` (e.g. 今日重点): full clear once per ET day.
         """
         session_key = session.strip()
         names = [name.strip() for name in rule_names if name.strip()]
@@ -1162,6 +1163,16 @@ class TonghuashunClient:
         for name in self._clear_important_day_sync(day):
             if name not in cleared:
                 cleared.append(name)
+        days = self._group_days()
+        daily = [
+            name.strip()
+            for name in (daily_clear_names or [])
+            if name and str(name).strip()
+        ]
+        pending_daily = [name for name in daily if days.get(name) != day]
+        for name in self._clear_day_sync(pending_daily, day):
+            if name not in cleared:
+                cleared.append(name)
         return cleared
 
     async def clear_session_day(
@@ -1170,10 +1181,16 @@ class TonghuashunClient:
         day: str,
         rule_names: list[str],
         shared_rule_names: list[str] | None = None,
+        daily_clear_names: list[str] | None = None,
     ) -> list[str]:
-        """Clear this session's rule + 今日盘x分组; 今日自选 clears once per ET day."""
+        """Clear this session's rule + 今日盘x分组; 今日自选/指定分组 clears once per ET day."""
         return await asyncio.to_thread(
-            self._clear_session_day_sync, session, day, rule_names, shared_rule_names
+            self._clear_session_day_sync,
+            session,
+            day,
+            rule_names,
+            shared_rule_names,
+            daily_clear_names,
         )
 
     def list_sync(self) -> list[tuple[str, str]]:

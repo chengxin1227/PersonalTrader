@@ -5278,8 +5278,8 @@ class MonitorEngine:
     async def _maybe_sync_tonghuashun_groups(self, config: RulesConfig) -> None:
         """Create groups once; clear each session's rule + 今日盘x分组 on that session's next day.
 
-        今日自选 clears once per ET day. Shared rule groups drop the previous session's tags
-        when the next session starts.
+        今日自选 / 今日重点 clear once per ET day. Shared rule groups drop the previous
+        session's tags when the next session starts.
         """
         if not self.ths.configured:
             return
@@ -5290,8 +5290,10 @@ class MonitorEngine:
             if not rule.enabled or _is_symbol_close_rule(rule) or _skips_ths_rule_group(rule):
                 continue
             names.extend(self._ths_group_names_for_rule(rule))
+        group_watch_name = ""
         if config.group_watch.enabled and config.group_watch.group_name.strip():
-            names.append(config.group_watch.group_name.strip())
+            group_watch_name = config.group_watch.group_name.strip()
+            names.append(group_watch_name)
         session = self._ths_active_session()
         need_structure = not self._ths_groups_synced
         need_session_clear = bool(session) and self._ths_cleared_session_day.get(session) != day
@@ -5319,10 +5321,23 @@ class MonitorEngine:
                             continue
                         session_names.extend(self._ths_group_names_for_rule(rule))
                     shared_names = _shared_rule_group_names(config)
+                    daily_clear = [group_watch_name] if group_watch_name else []
                     cleared = await self.ths.clear_session_day(
-                        session, day, session_names, shared_rule_names=shared_names
+                        session,
+                        day,
+                        session_names,
+                        shared_rule_names=shared_names,
+                        daily_clear_names=daily_clear,
                     )
                     self._ths_cleared_session_day[session] = day
+                    if group_watch_name and self.store.roll_group_watch_day(
+                        group_watch_name, day
+                    ):
+                        logger.info(
+                            "group_watch baselines cleared for %s on %s",
+                            group_watch_name,
+                            day,
+                        )
                     if cleared:
                         logger.info(
                             "同花顺 cleared %s groups for %s: %s",

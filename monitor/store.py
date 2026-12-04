@@ -839,6 +839,25 @@ class Store:
         payload = self._load_group_watch_baselines()
         _atomic_write_json(self._group_watch_baselines_path, payload)
 
+    def roll_group_watch_day(self, group: str, day: str) -> bool:
+        """Wipe baselines for ``group`` once per ET ``day``. Returns True if wiped."""
+        group_key = group.strip()
+        day_key = day.strip()
+        if not group_key or not day_key:
+            return False
+        groups = self._load_group_watch_baselines()
+        meta = groups.get("_days")
+        if not isinstance(meta, dict):
+            meta = {}
+            groups["_days"] = meta
+        if meta.get(group_key) == day_key:
+            return False
+        if group_key in groups:
+            groups[group_key] = {}
+        meta[group_key] = day_key
+        self._save_group_watch_baselines()
+        return True
+
     def group_watch_baseline_price(
         self, group: str, symbol: str, *, session: str | None = None
     ) -> float | None:

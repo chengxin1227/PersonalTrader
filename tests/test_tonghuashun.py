@@ -146,23 +146,35 @@ def test_clear_session_day_clears_session_group_and_important_once(tmp_path):
     client._clear_session_watchlist_tags = lambda session: None  # type: ignore[method-assign]
 
     first = client._clear_session_day_sync(
-        "盘后", "2026-11-20", ["今日盘后涨幅最高前5的股票"]
+        "盘后",
+        "2026-11-20",
+        ["今日盘后涨幅最高前5的股票"],
+        daily_clear_names=["今日重点"],
     )
     assert "今日盘后涨幅最高前5的股票" in first
     assert "今日自选" in first
+    assert "今日重点" in first
     assert "今日盘后分组" not in first
     assert not any("今日盘后分组" in batch for batch in cleared_batches)
     assert any("今日自选" in batch for batch in cleared_batches)
+    assert any("今日重点" in batch for batch in cleared_batches)
 
-    # Same ET day: 今日自选 already stamped, so important clear is a no-op.
-    client._group_days = lambda: {"今日自选": "2026-11-20"}  # type: ignore[method-assign]
+    # Same ET day: 今日自选 / 今日重点 already stamped, so daily clears are no-ops.
+    client._group_days = lambda: {
+        "今日自选": "2026-11-20",
+        "今日重点": "2026-11-20",
+    }  # type: ignore[method-assign]
     cleared_batches.clear()
     second = client._clear_session_day_sync(
-        "盘中", "2026-11-20", ["某盘中规则"]
+        "盘中",
+        "2026-11-20",
+        ["某盘中规则"],
+        daily_clear_names=["今日重点"],
     )
     assert "某盘中规则" in second
     assert "今日盘中分组" not in second
     assert "今日自选" not in second
+    assert "今日重点" not in second
 
 
 def test_rule_group_session_tags_round_trip(tmp_path):

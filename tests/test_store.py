@@ -25,6 +25,24 @@ def test_cooldown_and_price_state(tmp_path):
     assert store.spike_seen_at("2026-10-02", "premarket", "NIVF") is None
 
 
+def test_group_watch_baselines_roll_clears_once_per_day(tmp_path):
+    store = Store(tmp_path)
+    group = "今日重点"
+    now = datetime(2026, 12, 5, 15, 0, tzinfo=timezone.utc)
+    store.sync_group_watch_baselines(
+        group, ["SPWR"], {"SPWR": 2.0}, session="盘中", when=now
+    )
+    assert store.roll_group_watch_day(group, "2026-12-05") is True
+    assert store.group_watch_baseline_price(group, "SPWR") is None
+    assert store.roll_group_watch_day(group, "2026-12-05") is False
+    store.sync_group_watch_baselines(
+        group, ["SPWR"], {"SPWR": 3.0}, session="盘中", when=now
+    )
+    assert store.group_watch_baseline_price(group, "SPWR", session="盘中") == 3.0
+    assert store.roll_group_watch_day(group, "2026-12-06") is True
+    assert store.group_watch_baseline_price(group, "SPWR") is None
+
+
 def test_group_watch_baselines_first_seen_and_reset(tmp_path):
     store = Store(tmp_path)
     group = "今日重点"

@@ -3,6 +3,7 @@ from monitor.engine import _shared_rule_group_names
 from monitor.problems import problem_notice
 from monitor.tonghuashun import (
     TonghuashunClient,
+    _SESSION_WATCHLIST_ENABLED,
     _SESSION_WATCHLIST_GROUP,
     _SESSION_WATCHLIST_GROUPS,
     _encrypt,
@@ -15,6 +16,7 @@ from monitor.tonghuashun import (
 
 
 def test_session_watchlist_groups_are_今日盘x():
+    assert _SESSION_WATCHLIST_ENABLED is False
     assert _SESSION_WATCHLIST_GROUP == {
         "盘前": "今日盘前分组",
         "盘中": "今日盘中分组",
@@ -37,11 +39,18 @@ def test_important_watchlist_previous_session_cycle():
 
 
 def test_shared_rule_group_names_from_live_rules():
+    from pathlib import Path
+
     from monitor.config import ROOT
     from monitor.rules import load_rules
 
-    config = load_rules(ROOT / "config" / "rules.yaml")
-    shared = set(_shared_rule_group_names(config))
+    live = load_rules(ROOT / "config" / "rules.yaml")
+    # Review rebuild: only 盘中 halt50 rules are live → no cross-session shared names.
+    assert set(_shared_rule_group_names(live)) == set()
+
+    backups = sorted((ROOT / "config").glob("rules.yaml.bak-before-comment-*"))
+    catalog = load_rules(backups[-1] if backups else Path(ROOT / "config" / "rules.yaml"))
+    shared = set(_shared_rule_group_names(catalog))
     # Board digests are not shared singles; AH/PM halt-or-5d use different group names.
     assert "今日盘后涨幅最高前5的股票" not in shared
     assert "熔断或5日盘后前5的股票" not in shared
@@ -57,15 +66,64 @@ def test_sync_groups_keep_includes_session_and_important():
     keep_names = ["今日盘后涨幅最高前5的股票"]
     keep = {
         "今日自选",
-        *_SESSION_WATCHLIST_GROUPS,
         *(name.strip() for name in keep_names if name.strip()),
     }
+    if _SESSION_WATCHLIST_ENABLED:
+        keep.update(_SESSION_WATCHLIST_GROUPS)
     assert keep == {
         "今日自选",
-        "今日盘前分组",
-        "今日盘中分组",
-        "今日盘后分组",
         "今日盘后涨幅最高前5的股票",
+    }
+    assert "今日盘前分组" not in keep
+    assert "今日盘中分组" not in keep
+    assert "今日盘后分组" not in keep
+
+
+def test_sync_groups_never_deletes_customs(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path,
+        ths_username="",
+        ths_password="",
+        slack_webhook_url="https://example.invalid",
+    )
+    client = TonghuashunClient(settings)
+    client.set_important_group("今日自选")
+    client._mark_managed_group("监控建的旧规则")
+
+    customs = [
+        {"id": "0_1", "name": "今日自选", "content": ""},
+        {"id": "0_2", "name": "监控建的旧规则", "content": ""},
+        {"id": "0_3", "name": "用户自己建的分组", "content": ""},
+        {"id": "0_4", "name": "盘中涨超35%的股票", "content": ""},
+    ]
+    deleted_names: list[str] = []
+
+    def fake_custom_groups(_http):
+        return list(customs)
+
+    def fake_group(_http, name: str):
+        customs.append({"id": f"0_{len(customs)+10}", "name": name, "content": ""})
+        client._mark_managed_group(name)
+        return f"0_{len(customs)+9}", []
+
+    def fake_delete(_http, group_id: str, name: str):
+        deleted_names.append(name)
+        customs[:] = [g for g in customs if g.get("name") != name]
+        client._unmanage_group(name)
+
+    client._custom_groups = fake_custom_groups  # type: ignore[method-assign]
+    client._group = fake_group  # type: ignore[method-assign]
+    client._delete_custom_group = fake_delete  # type: ignore[method-assign]
+    client._with_session = lambda work: work(object())  # type: ignore[method-assign]
+
+    result = client._sync_groups_sync(["盘中涨超35%的股票"])
+    assert result["deleted"] == []
+    assert deleted_names == []
+    assert {g["name"] for g in customs} >= {
+        "今日自选",
+        "监控建的旧规则",
+        "用户自己建的分组",
+        "盘中涨超35%的股票",
     }
 
 
@@ -90,9 +148,10 @@ def test_clear_session_day_clears_session_group_and_important_once(tmp_path):
     first = client._clear_session_day_sync(
         "盘后", "2026-11-20", ["今日盘后涨幅最高前5的股票"]
     )
-    assert "今日盘后分组" in first
+    assert "今日盘后涨幅最高前5的股票" in first
     assert "今日自选" in first
-    assert any("今日盘后分组" in batch for batch in cleared_batches)
+    assert "今日盘后分组" not in first
+    assert not any("今日盘后分组" in batch for batch in cleared_batches)
     assert any("今日自选" in batch for batch in cleared_batches)
 
     # Same ET day: 今日自选 already stamped, so important clear is a no-op.
@@ -101,7 +160,8 @@ def test_clear_session_day_clears_session_group_and_important_once(tmp_path):
     second = client._clear_session_day_sync(
         "盘中", "2026-11-20", ["某盘中规则"]
     )
-    assert "今日盘中分组" in second
+    assert "某盘中规则" in second
+    assert "今日盘中分组" not in second
     assert "今日自选" not in second
 
 

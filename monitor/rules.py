@@ -76,6 +76,18 @@ def _finish_with_market_cap(
     )
 
 
+def session_mark_pct(rule: Rule, quote: Quote) -> float | None:
+    """Session gain for the rule: peak of current/high when ``intraday_touch``."""
+    if rule.condition.intraday_touch:
+        marks = [
+            value
+            for value in (quote.change_pct, quote.session_high_pct)
+            if value is not None
+        ]
+        return max(marks) if marks else None
+    return quote.change_pct
+
+
 def matched_day_gain_tier(rule: Rule, quote: Quote) -> DayGainTier | None:
     """First tier whose prior-day floor and session gain both clear.
 
@@ -88,14 +100,15 @@ def matched_day_gain_tier(rule: Rule, quote: Quote) -> DayGainTier | None:
     floors = {float(item) for item in (quote.recent_day_gain_floors or [])}
     if not floors and quote.recent_day_spike is True and rule.condition.min_recent_day_change is not None:
         floors.add(float(rule.condition.min_recent_day_change))
+    # Tiers always allow once-high (same as intraday_touch) even if the flag is off.
     marks = [
         value
         for value in (quote.change_pct, quote.session_high_pct)
         if value is not None
     ]
-    if not marks:
+    session_gain = max(marks) if marks else None
+    if session_gain is None:
         return None
-    session_gain = max(marks)
     for tier in tiers:
         if tier.min_recent_day_change not in floors:
             continue
@@ -143,13 +156,14 @@ HALT_OR_5D_AH_THS_TODAY_100_OR_HALT = (
     "今日盘中一度涨超100%或涨停且盘后一度超5%"
 )
 
-# Tonghuashun subgroups for regular-halt50-fade-board (board rule stays one).
-REGULAR_HALT50_FADE_THS_HALT = "盘中熔断回落的股票"
-REGULAR_HALT50_FADE_THS_50 = "盘中50%回落的股票"
+# Tonghuashun subgroups for regular halt/50% pool board + rebound alerts.
+# Board refreshes these continuously (no digest); rebound alerts write the same groups.
+REGULAR_HALT50_FADE_THS_HALT = "盘中熔断的股票"
+REGULAR_HALT50_FADE_THS_50 = "盘中涨超50%的股票"
 
-# Tonghuashun subgroups for regular-halt50-rebound (alert rule stays one).
-REGULAR_HALT50_REBOUND_THS_HALT = "盘中熔断回升的股票"
-REGULAR_HALT50_REBOUND_THS_50 = "盘中50%回升的股票"
+# Tonghuashun subgroups for regular-halt50-rebound (same names as the board).
+REGULAR_HALT50_REBOUND_THS_HALT = REGULAR_HALT50_FADE_THS_HALT
+REGULAR_HALT50_REBOUND_THS_50 = REGULAR_HALT50_FADE_THS_50
 
 
 def halt_or_5d_ah_ths_groups() -> tuple[str, ...]:
@@ -407,7 +421,9 @@ def evaluate_premarket_scan(
 ) -> RuleEvaluation:
     if not in_premarket:
         return RuleEvaluation(matched=False, reason="not pre-market")
-    if quote.change_pct is None:
+    if quote.change_pct is None and (
+        not rule.condition.intraday_touch or quote.session_high_pct is None
+    ):
         return RuleEvaluation(matched=False, reason="no pre-market change")
     prior = _reject_without_earlier_spike(rule, quote, "pre-market")
     if prior is not None:
@@ -419,20 +435,23 @@ def evaluate_premarket_scan(
     tiered_day = bool(rule.condition.day_gain_tiers)
     day_min = rule.condition.min_recent_day_change
     matched_tier = matched_day_gain_tier(rule, quote) if day_tiers else None
+    mark = session_mark_pct(rule, quote)
     if rule.condition.min_fade_from_high is None and not tiered_day:
         if (
             rule.condition.min_prior_change is None
             and day_min is None
-            and quote.change_pct < rule.condition.value
+            and (mark is None or mark < rule.condition.value)
         ):
+            shown = quote.change_pct if quote.change_pct is not None else 0.0
             return RuleEvaluation(
                 matched=False,
-                reason=f"change {quote.change_pct:.2f}% < {rule.condition.value:.2f}%",
+                reason=f"change {shown:.2f}% < {rule.condition.value:.2f}%",
             )
-        if day_min is not None and quote.change_pct <= rule.condition.value:
+        if day_min is not None and (mark is None or mark <= rule.condition.value):
+            shown = mark if mark is not None else 0.0
             return RuleEvaluation(
                 matched=False,
-                reason=f"pre-market {quote.change_pct:.2f}% <= {rule.condition.value:.2f}%",
+                reason=f"pre-market {shown:.2f}% <= {rule.condition.value:.2f}%",
             )
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
@@ -466,12 +485,18 @@ def evaluate_premarket_scan(
             f"pre-market peak {peak:.2f}% (≥{rule.condition.value:g}%) "
             f"faded {fade_pp:.2f}pp to {quote.change_pct:.2f}%"
         )
-    else:
+    elif matched_tier is not None:
         session_text = (
             f"pre-market {quote.change_pct:.2f}% > {matched_tier.value:g}% "
             f"(day>{matched_tier.min_recent_day_change:g}%)"
-            if matched_tier is not None
-            else f"pre-market {quote.change_pct:.2f}% >= {rule.condition.value:.2f}%"
+        )
+    elif rule.condition.intraday_touch and mark is not None:
+        session_text = (
+            f"pre-market once {mark:.2f}% >= {rule.condition.value:.2f}%"
+        )
+    else:
+        session_text = (
+            f"pre-market {quote.change_pct:.2f}% >= {rule.condition.value:.2f}%"
         )
     return _finish_with_market_cap(
         rule, market_cap, cap_filtered=cap_filtered, session_text=session_text
@@ -561,7 +586,9 @@ def evaluate_regular_day_scan(
     cap_filtered: bool = False,
 ) -> RuleEvaluation:
     """Regular session among names that cleared a prior-day gain floor and/or halt."""
-    if quote.change_pct is None:
+    if quote.change_pct is None and (
+        not rule.condition.intraday_touch or quote.session_high_pct is None
+    ):
         return RuleEvaluation(matched=False, reason="no regular change")
     day_tiers = day_gain_tiers_for(rule)
     tiered_day = bool(rule.condition.day_gain_tiers)
@@ -570,10 +597,12 @@ def evaluate_regular_day_scan(
     wants_breaker = rule.condition.require_circuit_breaker
     if day_min is None and not tiered_day and not wants_breaker:
         return RuleEvaluation(matched=False, reason="no day-gain floor")
-    if not tiered_day and quote.change_pct <= rule.condition.value:
+    mark = session_mark_pct(rule, quote)
+    if not tiered_day and (mark is None or mark <= rule.condition.value):
+        shown = mark if mark is not None else 0.0
         return RuleEvaluation(
             matched=False,
-            reason=f"regular {quote.change_pct:.2f}% <= {rule.condition.value:.2f}%",
+            reason=f"regular {shown:.2f}% <= {rule.condition.value:.2f}%",
         )
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:
@@ -595,12 +624,15 @@ def evaluate_regular_day_scan(
         pool = _reject_without_halt_or_day(rule, quote)
         if pool is not None:
             return pool
-    session_text = (
-        f"regular {quote.change_pct:.2f}% > {matched_tier.value:g}% "
-        f"(day>{matched_tier.min_recent_day_change:g}%)"
-        if matched_tier is not None
-        else f"regular {quote.change_pct:.2f}% > {rule.condition.value:.2f}%"
-    )
+    if matched_tier is not None:
+        session_text = (
+            f"regular {quote.change_pct:.2f}% > {matched_tier.value:g}% "
+            f"(day>{matched_tier.min_recent_day_change:g}%)"
+        )
+    elif rule.condition.intraday_touch and mark is not None:
+        session_text = f"regular once {mark:.2f}% > {rule.condition.value:.2f}%"
+    else:
+        session_text = f"regular {quote.change_pct:.2f}% > {rule.condition.value:.2f}%"
     return _finish_with_market_cap(
         rule, market_cap, cap_filtered=cap_filtered, session_text=session_text
     )
@@ -697,7 +729,9 @@ def evaluate_afterhours_scan(
 ) -> RuleEvaluation:
     if not in_afterhours:
         return RuleEvaluation(matched=False, reason="not after-hours")
-    if quote.change_pct is None:
+    if quote.change_pct is None and (
+        not rule.condition.intraday_touch or quote.session_high_pct is None
+    ):
         return RuleEvaluation(matched=False, reason="no after-hours change")
     fade = _reject_without_peak_fade(rule, quote)
     if fade is not None:
@@ -711,17 +745,22 @@ def evaluate_afterhours_scan(
     day_min = rule.condition.min_recent_day_change
     matched_tier = matched_day_gain_tier(rule, quote) if day_tiers else None
     strict_session = regular_min is not None or day_min is not None or tiered_day
+    mark = session_mark_pct(rule, quote)
     if rule.condition.min_fade_from_high is None and not tiered_day:
         if rule.condition.min_prior_change is None and not strict_session:
-            if quote.change_pct < rule.condition.value:
+            if mark is None or mark < rule.condition.value:
+                shown = quote.change_pct if quote.change_pct is not None else 0.0
                 return RuleEvaluation(
                     matched=False,
-                    reason=f"change {quote.change_pct:.2f}% < {rule.condition.value:.2f}%",
+                    reason=f"change {shown:.2f}% < {rule.condition.value:.2f}%",
                 )
-        elif rule.condition.min_prior_change is None and quote.change_pct <= rule.condition.value:
+        elif rule.condition.min_prior_change is None and (
+            mark is None or mark <= rule.condition.value
+        ):
+            shown = mark if mark is not None else 0.0
             return RuleEvaluation(
                 matched=False,
-                reason=f"after-hours {quote.change_pct:.2f}% <= {rule.condition.value:.2f}%",
+                reason=f"after-hours {shown:.2f}% <= {rule.condition.value:.2f}%",
             )
     if regular_min is not None:
         regular = quote.regular_change_pct

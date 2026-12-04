@@ -89,7 +89,7 @@ def test_holiday_skips_leaderboard(tmp_path):
 
     rule = Rule(
         id="regular-halt50-fade-board",
-        name="盘中熔断或50%回落的股票",
+        name="盘中熔断或50%的股票",
         symbol="*",
         condition=Condition(
             type=ConditionType.REGULAR_GAIN,

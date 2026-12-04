@@ -27,8 +27,9 @@ _GROUP_AGENT = "Hexin_Gphone/11.28.03 (Royal Flush) okhttp/3.14.9"
 _SESSION_SECONDS = 12 * 60 * 60
 # Most common US market id in our cache when 自选 add/del cannot resolve a code.
 _DEFAULT_US_MARKET = "186"
-# Session keys → 今日盘前/盘中/盘后分组. Tags track which session added each symbol.
-# Singles also go to 今日自选 (cleared once per ET day). 我的自选 is unused.
+# Session keys → 今日盘前/盘中/盘后分组 (disabled: do not create, sync-keep, or write).
+# Singles go to rule groups + 今日自选 (cleared once per ET day). 我的自选 is unused.
+_SESSION_WATCHLIST_ENABLED = False
 _SESSION_WATCHLIST_GROUP = {
     "盘前": "今日盘前分组",
     "盘中": "今日盘中分组",
@@ -133,6 +134,7 @@ class TonghuashunClient:
         self._cookies: dict[str, str] | None = None
         self._saved_at = 0.0
         self._days_path = settings.data_dir / "ths_group_days.json"
+        self._managed_groups_path = settings.data_dir / "ths_managed_groups.json"
         self._watchlist_sessions_path = settings.data_dir / "ths_watchlist_sessions.json"
         self._important_sessions_path = settings.data_dir / "ths_important_watchlist_sessions.json"
         self._late_sessions_path = settings.data_dir / "ths_late_watchlist_sessions.json"
@@ -140,6 +142,7 @@ class TonghuashunClient:
         self._lock = threading.Lock()
         self._markets: dict[str, str] | None = None
         self._days: dict[str, str] | None = None
+        self._managed_groups: set[str] | None = None
         self._watchlist_sessions: dict[str, str] | None = None
         self._important_sessions: dict[str, str] | None = None
         self._late_sessions: dict[str, str] | None = None
@@ -655,6 +658,45 @@ class TonghuashunClient:
         self._days_path.parent.mkdir(parents=True, exist_ok=True)
         self._days_path.write_text(json.dumps(days, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    def _managed_group_names(self) -> set[str]:
+        """Custom groups this monitor created (safe to delete when unused)."""
+        if self._managed_groups is None:
+            try:
+                raw = json.loads(self._managed_groups_path.read_text(encoding="utf-8"))
+                names = raw if isinstance(raw, list) else raw.get("names", [])
+                self._managed_groups = {
+                    str(name).strip() for name in names if str(name).strip()
+                }
+            except (OSError, ValueError, AttributeError, TypeError):
+                self._managed_groups = set()
+        return self._managed_groups
+
+    def _save_managed_groups(self) -> None:
+        names = sorted(self._managed_group_names())
+        self._managed_groups_path.parent.mkdir(parents=True, exist_ok=True)
+        self._managed_groups_path.write_text(
+            json.dumps({"names": names}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def _mark_managed_group(self, name: str) -> None:
+        cleaned = name.strip()
+        if not cleaned:
+            return
+        managed = self._managed_group_names()
+        if cleaned in managed:
+            return
+        managed.add(cleaned)
+        self._save_managed_groups()
+
+    def _unmanage_group(self, name: str) -> None:
+        cleaned = name.strip()
+        managed = self._managed_group_names()
+        if cleaned not in managed:
+            return
+        managed.discard(cleaned)
+        self._save_managed_groups()
+
     def _custom_groups(self, http: httpx.Client) -> list[dict]:
         _version, groups = self._groups(http)
         return [g for g in groups if str(g.get("id", "")).startswith("0_")]
@@ -705,6 +747,7 @@ class TonghuashunClient:
         group_id = str(created.get("id") or "")
         if not group_id:
             raise TonghuashunError(f"同花顺建分组没有返回编号: {name}")
+        self._mark_managed_group(name)
         logger.info("同花顺 created group %s", name)
         return group_id, []
 
@@ -725,17 +768,41 @@ class TonghuashunClient:
             },
         )
 
+    def _delete_custom_group(self, http: httpx.Client, group_id: str, name: str) -> None:
+        """Delete one type-0 custom group (never type-1 dynamic formula groups)."""
+        version, _groups = self._groups(http)
+        self._group_call(
+            http,
+            "POST",
+            "/group/v1/delete",
+            {"ids": group_id, "version": version, "from": "sjcg_gphone"},
+        )
+        logger.info("同花顺 deleted group %s", name)
+        days = self._group_days()
+        if name in days:
+            days.pop(name, None)
+            self._save_group_days()
+        self._clear_rule_group_tags(name)
+        self._unmanage_group(name)
+
     def _sync_groups_sync(self, keep_names: list[str]) -> dict[str, list[str]]:
-        """Ensure rule groups + 今日自选 + 今日盘x分组 exist. Never delete user groups."""
+        """Ensure rule groups + 今日自选 exist. Never delete any Tonghuashun groups.
+
+        User-built customs and type-1 动态分组 are left alone. Unused monitor rule
+        groups are also kept (rename leftovers) so manual groups are never removed.
+        今日盘前/盘中/盘后分组 are not kept while ``_SESSION_WATCHLIST_ENABLED`` is off.
+        """
         keep = {
             self._important_group,
-            *_SESSION_WATCHLIST_GROUPS,
             *(name.strip() for name in keep_names if name.strip()),
         }
+        if _SESSION_WATCHLIST_ENABLED:
+            keep.update(_SESSION_WATCHLIST_GROUPS)
 
         def work(http: httpx.Client) -> dict[str, list[str]]:
             created: list[str] = []
-            present = {str(g.get("name") or "") for g in self._custom_groups(http)}
+            customs = self._custom_groups(http)
+            present = {str(g.get("name") or ""): g for g in customs}
             for name in sorted(keep):
                 if name not in present:
                     self._group(http, name)
@@ -982,7 +1049,9 @@ class TonghuashunClient:
         return await asyncio.to_thread(self._clear_day_sync, names, day)
 
     async def add_daily(self, symbols: list[str], session: str) -> None:
-        """Bump names into the session group (今日盘前/盘中/盘后分组)."""
+        """Bump names into 今日盘前/盘中/盘后分组 (no-op while session groups are disabled)."""
+        if not _SESSION_WATCHLIST_ENABLED:
+            return
         await asyncio.to_thread(self._add_summary_sync, symbols, session, important=False)
 
     async def add_important(self, symbols: list[str], session: str) -> None:
@@ -1067,17 +1136,17 @@ class TonghuashunClient:
         rule_names: list[str],
         shared_rule_names: list[str] | None = None,
     ) -> list[str]:
-        """Clear this session's rule + 今日盘x分组 for the new ET day.
+        """Clear this session's rule groups for the new ET day.
 
         Shared rule groups: drop the previous session's symbols when this session starts.
         今日自选: full clear once per ET day.
         """
         session_key = session.strip()
         names = [name.strip() for name in rule_names if name.strip()]
-        if session_key in _SESSION_WATCHLIST_GROUP:
+        if _SESSION_WATCHLIST_ENABLED and session_key in _SESSION_WATCHLIST_GROUP:
             names.append(_session_watchlist_group(session_key))
         cleared = self._clear_day_sync(names, day)
-        if session_key in _SESSION_WATCHLIST_GROUP:
+        if _SESSION_WATCHLIST_ENABLED and session_key in _SESSION_WATCHLIST_GROUP:
             self._clear_session_watchlist_tags(session_key)
         prev = previous_watchlist_session(session_key)
         shared = [

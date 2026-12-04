@@ -140,6 +140,39 @@ def test_session_open_window_covers_premarket_regular_afterhours():
     assert not session_open_window(datetime(2026, 10, 17, 9, 30, tzinfo=ET), minutes=15)
 
 
+def test_rule_session_open_respects_min_session_elapsed_minutes():
+    from unittest.mock import patch
+
+    from monitor.engine import MonitorEngine
+    from monitor.models import Condition, ConditionType, Rule
+
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.market = object()
+    rule = Rule(
+        id="afterhours-5d100-5",
+        name="盘后涨超5%过去5天涨超100%的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.AFTERHOURS_GAIN,
+            value=5,
+            min_recent_day_change=100,
+            recent_day_count=5,
+            min_session_elapsed_minutes=15,
+        ),
+    )
+    with (
+        patch("monitor.engine.is_trading_day", return_value=True),
+        patch("monitor.engine.is_afterhours", return_value=True),
+        patch("monitor.engine.now_et") as now,
+    ):
+        now.return_value = datetime(2026, 12, 4, 16, 0, tzinfo=ET)
+        assert engine._rule_session_open(rule) is False
+        now.return_value = datetime(2026, 12, 4, 16, 14, 59, tzinfo=ET)
+        assert engine._rule_session_open(rule) is False
+        now.return_value = datetime(2026, 12, 4, 16, 15, tzinfo=ET)
+        assert engine._rule_session_open(rule) is True
+
+
 def test_check_reminder_text_plain_label_when_no_rules():
     assert check_reminder_text("准备买入", []) == "准备买入"
 
@@ -217,6 +250,31 @@ def test_session_late_window_is_second_half_of_each_session():
     # Explicit hours override still works.
     assert session_late_window("regular", datetime(2026, 10, 15, 14, 0, tzinfo=ET), hours=2)
     assert not session_late_window("regular", datetime(2026, 10, 15, 13, 59, tzinfo=ET), hours=2)
+    # Bounded window: last 3.75h until 2h before close → 12:15–14:00 ET.
+    assert session_late_window(
+        "regular",
+        datetime(2026, 10, 15, 12, 15, tzinfo=ET),
+        hours=3.75,
+        end_hours=2,
+    )
+    assert session_late_window(
+        "regular",
+        datetime(2026, 10, 15, 13, 59, tzinfo=ET),
+        hours=3.75,
+        end_hours=2,
+    )
+    assert not session_late_window(
+        "regular",
+        datetime(2026, 10, 15, 14, 0, tzinfo=ET),
+        hours=3.75,
+        end_hours=2,
+    )
+    assert not session_late_window(
+        "regular",
+        datetime(2026, 10, 15, 12, 14, tzinfo=ET),
+        hours=3.75,
+        end_hours=2,
+    )
 
 
 def test_afterhours_board_slot_is_each_half_hour():

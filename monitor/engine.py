@@ -21,6 +21,7 @@ from monitor.moomoo_client import (
 )
 from monitor.models import (
     Alert,
+    Condition,
     ConditionType,
     DayGainTier,
     ImportantConfig,
@@ -331,6 +332,16 @@ def _is_day_spike_singles_rule(rule: Rule) -> bool:
     return _is_day_spike_rule(rule) and not _is_leaderboard_rule(rule)
 
 
+def _records_day_gain_as_close(rule: Rule) -> bool:
+    """Prior-day floor comes from regular-session close (not intraday once-high)."""
+    return (not rule.condition.intraday_touch) or rule.condition.recent_day_close
+
+
+def _records_day_gain_as_touch(rule: Rule) -> bool:
+    """Prior-day floor is recorded from intraday once-high during RTH/AH catch-up."""
+    return rule.condition.intraday_touch and not rule.condition.recent_day_close
+
+
 def _day_gain_floors(rule: Rule) -> list[float]:
     """Distinct prior-day gain floors this rule needs recorded / pooled."""
     if rule.condition.day_gain_tiers:
@@ -351,12 +362,15 @@ def _day_gain_floors(rule: Rule) -> list[float]:
 def _day_gain_include_today(rule: Rule, *, session_allows: bool) -> bool:
     """Whether the day-gain lookback may include the current ET date.
 
-    「过去N日」(N>1 or day_gain_tiers) always means completed sessions only — today
+    「过去N日」(N>1 or day_gain_tiers) usually means completed sessions only — today
     is covered by today-touch / halt rules instead. Single-day floors (day25) may
     include today after the regular close (after-hours only).
+    Set ``recent_day_include_today`` to force including today even when N>1.
     """
     if not session_allows:
         return False
+    if rule.condition.recent_day_include_today:
+        return True
     if rule.condition.day_gain_tiers:
         return False
     return rule.condition.recent_day_count <= 1
@@ -398,15 +412,20 @@ def _skips_ths_rule_group(rule: Rule) -> bool:
 
 
 def _sorts_ths_by_entity_change(rule: Rule) -> bool:
-    """Halt/50% fade + rebound 同花顺 groups: sort by 实体涨幅 (price−open)/open."""
-    return rule.id in {"regular-halt50-fade-board", "regular-halt50-rebound"}
+    """同花顺 groups sorted by 实体涨幅 (price−session open)/open, keep only >0."""
+    return rule.id in {
+        "regular-halt50-fade-board",
+        "regular-halt50-rebound",
+        "afterhours-50-rebound",
+        "premarket-50-rebound",
+    }
 
 
-def entity_change_pct(price: float | None, daily_open: float | None) -> float:
-    """Tonghuashun 实体涨幅% = (price − open) / open × 100."""
-    if price is None or daily_open is None or daily_open <= 0:
+def entity_change_pct(price: float | None, session_open: float | None) -> float:
+    """实体涨幅% = (price − session open) / open × 100."""
+    if price is None or session_open is None or session_open <= 0:
         return float("-inf")
-    return (float(price) - float(daily_open)) / float(daily_open) * 100.0
+    return (float(price) - float(session_open)) / float(session_open) * 100.0
 
 
 def peak_fade_score(peak: float | None, close: float | None) -> float:
@@ -500,6 +519,7 @@ def _important_reminders(config: ImportantConfig) -> list[CheckReminder]:
                 time_cls(int(hour_s), int(minute_s)),
                 tuple(item.rule_ids),
                 item.label,
+                high_priority=bool(item.high_priority),
             )
         )
     return reminders
@@ -1148,6 +1168,7 @@ class MonitorEngine:
                     continue
                 await self._maybe_send_check_reminders(config)
                 await self._run_watched_symbols(config)
+                await self._run_group_watch(config)
                 rules = [
                     rule
                     for rule in config.rules
@@ -1171,9 +1192,7 @@ class MonitorEngine:
                     if rule.enabled and _is_day_spike_singles_rule(rule)
                 ]
                 closing_rules = [
-                    rule
-                    for rule in day_gain_rules
-                    if not rule.condition.intraday_touch
+                    rule for rule in day_gain_rules if _records_day_gain_as_close(rule)
                 ]
                 trend_rules = [
                     rule for rule in config.rules if rule.enabled and _is_trend_rule(rule)
@@ -1307,7 +1326,7 @@ class MonitorEngine:
                     active_day = _rules_for_active_session(day_gain_rules)
                     active_halt = _rules_for_active_session(halt_or_day_rules)
                     touch_rules = [
-                        rule for rule in active_day if rule.condition.intraday_touch
+                        rule for rule in active_day if _records_day_gain_as_touch(rule)
                     ]
                     touch_rules.extend(
                         rule
@@ -1409,7 +1428,7 @@ class MonitorEngine:
                     # Only 盘后 copies of day25 / 5d / halt — not 盘前/盘中 variants.
                     active_day = _rules_for_active_session(day_gain_rules)
                     afterhours_touch_day = [
-                        rule for rule in active_day if rule.condition.intraday_touch
+                        rule for rule in active_day if _records_day_gain_as_touch(rule)
                     ]
                     afterhours_touch_day.extend(
                         rule
@@ -1852,6 +1871,13 @@ class MonitorEngine:
             marks = await self._moomoo_snapshots(client, symbols)
         if not marks:
             return []
+        day = now_et().date().isoformat()
+        if afterhours:
+            peaks = self.store.afterhours_peaks(day)
+        elif premarket:
+            peaks = self.store.premarket_peaks(day)
+        else:
+            peaks = self.store.peak_gains(day)
         matched: list[Quote] = []
         for symbol in symbols:
             mark = marks.get(symbol)
@@ -1859,6 +1885,23 @@ class MonitorEngine:
                 continue
             mark.recent_day_gain_floors = floors_by_symbol.get(symbol, [])
             mark.recent_day_spike = bool(mark.recent_day_gain_floors)
+            if rule.condition.intraday_touch:
+                key = symbol.upper()
+                stored = peaks.get(key)
+                candidates = [
+                    value
+                    for value in (mark.session_high_pct, mark.change_pct, stored)
+                    if value is not None
+                ]
+                if candidates:
+                    best = max(candidates)
+                    mark.session_high_pct = best
+                    if afterhours:
+                        self.store.note_afterhours_peak(day, key, best)
+                    elif premarket:
+                        self.store.note_premarket_peak(day, key, best)
+                    else:
+                        self.store.note_peak_gain(day, key, best)
             scan_rule = _confirm_scan_rule(rule)
             if afterhours:
                 evaluation = evaluate_afterhours_scan(
@@ -1970,7 +2013,7 @@ class MonitorEngine:
         sync_by_key = {
             item.key: item.sync_watchlist for item in config.important.reminders
         }
-        pending: list[tuple[str, str, str, list[Rule], bool]] = []
+        pending: list[tuple[str, str, str, list[Rule], bool, bool]] = []
         async with self._lock:
             state = self.store.load_state()
             sent = state.get("check_reminders")
@@ -1999,11 +2042,16 @@ class MonitorEngine:
                         reminder.label,
                         ordered,
                         bool(sync_by_key.get(reminder.key)),
+                        bool(reminder.high_priority),
                     )
                 )
-        for stamp, key, label, rules, sync_watchlist in pending:
+        for stamp, key, label, rules, sync_watchlist, high_priority in pending:
             try:
-                await self._deliver_check_reminder(label, [rule.name for rule in rules])
+                await self._deliver_check_reminder(
+                    label,
+                    [rule.name for rule in rules],
+                    high_priority=high_priority,
+                )
                 if sync_watchlist and rules:
                     await self._sync_important_reminder_watchlist(config, rules)
             except Exception as exc:  # noqa: BLE001
@@ -2056,12 +2104,15 @@ class MonitorEngine:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("同花顺 important reminder sync failed: %s", exc)
 
-    async def _deliver_check_reminder(self, label: str, names: list[str]) -> None:
+    async def _deliver_check_reminder(
+        self, label: str, names: list[str], *, high_priority: bool = True
+    ) -> None:
         text = check_reminder_text(label, names)
         routes = getattr(self, "routes", None)
         notify = CHECK_REMINDER_NOTIFY
-        # Check reminders (12:30 / 15:45 / 16:15 / 18:00 / 19:45 ET) → 今日盘后/盘中自选 by session.
+        # Timed reminders → session Pushover app by current ET session.
         session = et_session_name() or "盘后"
+        title = "重要提醒" if high_priority else "提醒"
         slack_url = ""
         token = ""
         if routes is not None and routes.has_slack(notify):
@@ -2078,9 +2129,9 @@ class MonitorEngine:
             try:
                 await self.pushover.send_text(
                     text,
-                    title="重要提醒",
+                    title=title,
                     token=token,
-                    priority=1,
+                    priority=1 if high_priority else None,
                     sound="pushover",
                 )
                 delivered = True
@@ -2088,7 +2139,7 @@ class MonitorEngine:
                 errors.append(exc)
         if self.slack is not None and slack_url:
             try:
-                await self.slack.send_text(f"重要提醒\n{text}", webhook_url=slack_url)
+                await self.slack.send_text(f"{title}\n{text}", webhook_url=slack_url)
                 delivered = True
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
@@ -2171,6 +2222,116 @@ class MonitorEngine:
                 await self.ths.add_daily([symbol], session)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("同花顺 watched symbol failed for %s: %s", symbol, exc)
+
+    def _group_watch_rule(
+        self, config: RulesConfig, symbol: str, *, threshold: float
+    ) -> Rule:
+        """Synthetic rule so group-watch hits reuse _fire_alert / 今日自选."""
+        watch = config.group_watch
+        # Distinct id per threshold so once_per_session keys do not collide.
+        tier = f"{threshold:g}".replace(".", "p")
+        return Rule(
+            id=f"group-watch-baseline-{tier}",
+            name=watch.group_name,
+            description=(
+                f"同花顺「{watch.group_name}」分组内，相对加入后基准价涨幅超过 "
+                f"{threshold:g}% 时提醒（每交易日每档一次）"
+            ),
+            label=f"分组基准涨幅>{threshold:g}%",
+            notify=watch.notify,
+            symbol=symbol,
+            enabled=True,
+            once_per_session=True,
+            skip_ths_group=True,
+            cooldown_minutes=240,
+            condition=Condition(
+                type=ConditionType.REGULAR_GAIN,
+                value=threshold,
+            ),
+            slack_message="{stock_name}{field_gap}{move_text}{price_text}",
+        )
+
+    async def _run_group_watch(self, config: RulesConfig) -> None:
+        """盘中/盘后: members vs first-seen baseline; only same-session adds are watched."""
+        watch = config.group_watch
+        if not watch.enabled or not watch.group_name.strip():
+            return
+        if is_regular_session():
+            session = "盘中"
+        elif is_afterhours():
+            session = "盘后"
+        else:
+            return
+        delay = watch.min_session_elapsed_minutes
+        if delay is not None and session_open_window(now_et(), minutes=int(delay)):
+            return
+        if self.moomoo is None or not self.ths.configured:
+            return
+        group = watch.group_name.strip()
+        try:
+            members = await self.ths.group_symbols(group)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("同花顺 group watch read failed for %s: %s", group, exc)
+            return
+        members = [symbol.strip().upper() for symbol in members if symbol and str(symbol).strip()]
+        if not members:
+            # Still sync so removals clear baselines when the group is emptied.
+            self.store.sync_group_watch_baselines(group, [], {}, session=session)
+            return
+        if session == "盘后":
+            quotes = await self.moomoo.after_hours_quotes(members)
+        else:
+            quotes = await self._moomoo_snapshots(self.moomoo, members)
+        await self._drain_client_problem(self.moomoo)
+        prices: dict[str, float] = {}
+        for symbol, quote in (quotes or {}).items():
+            price = quote.after_hours_price if session == "盘后" else quote.price
+            if price is None:
+                price = quote.price
+            if price is not None and price > 0:
+                prices[symbol] = float(price)
+        baselines = self.store.sync_group_watch_baselines(
+            group, members, prices, session=session
+        )
+        thresholds = list(watch.thresholds)
+        for symbol in members:
+            quote = (quotes or {}).get(symbol)
+            baseline = baselines.get(symbol)
+            if quote is None or baseline is None or baseline <= 0:
+                continue
+            price = prices.get(symbol)
+            if price is None:
+                continue
+            gain = (price - baseline) / baseline * 100.0
+            # Fire every crossed tier (15 / 30 / 50…); each has its own once_per_session key.
+            for threshold in thresholds:
+                if gain <= threshold:
+                    continue
+                alert_quote = quote.model_copy(update={"price": price, "change_pct": gain})
+                rule = self._group_watch_rule(config, symbol, threshold=threshold)
+                # Tag condition session so once_per_session keys split 盘中 vs 盘后.
+                if session == "盘后":
+                    rule = rule.model_copy(
+                        update={
+                            "condition": rule.condition.model_copy(
+                                update={"type": ConditionType.AFTERHOURS_GAIN}
+                            )
+                        }
+                    )
+                async with self._lock:
+                    state = self.store.load_state()
+                    await self._fire_alert(
+                        rule,
+                        alert_quote,
+                        state,
+                        extra={
+                            "group_watch_baseline": baseline,
+                            "group_watch_gain": gain,
+                            "group_watch_threshold": threshold,
+                        },
+                        cooldown_key=_alert_cooldown_key(rule, symbol),
+                    )
+                    self.store.save_state(state)
 
     async def _send_system(self, title: str, message: str) -> None:
         routes = getattr(self, "routes", None)
@@ -2430,26 +2591,35 @@ class MonitorEngine:
             return False
         kind = rule.condition.type
         if kind is ConditionType.AFTERHOURS_GAIN:
-            return is_afterhours()
-        if kind is ConditionType.PREMARKET_GAIN:
-            return is_premarket()
-        if kind in {ConditionType.REGULAR_GAIN, ConditionType.REGULAR_CLOSE}:
-            return is_regular_session()
-        if kind is ConditionType.SUDDEN_GAIN:
+            open_ok = is_afterhours()
+        elif kind is ConditionType.PREMARKET_GAIN:
+            open_ok = is_premarket()
+        elif kind in {ConditionType.REGULAR_GAIN, ConditionType.REGULAR_CLOSE}:
+            open_ok = is_regular_session()
+        elif kind is ConditionType.SUDDEN_GAIN:
             late = rule.condition.late_session
             if late == "afterhours":
-                return is_afterhours()
-            if late == "premarket":
-                return is_premarket()
-            return is_regular_session()
-        if kind is ConditionType.LATE_SESSION_GAIN:
+                open_ok = is_afterhours()
+            elif late == "premarket":
+                open_ok = is_premarket()
+            else:
+                open_ok = is_regular_session()
+        elif kind is ConditionType.LATE_SESSION_GAIN:
             late = rule.condition.late_session
             if late == "afterhours":
-                return is_afterhours()
-            if late == "premarket":
-                return is_premarket()
-            return is_regular_session()
-        return False
+                open_ok = is_afterhours()
+            elif late == "premarket":
+                open_ok = is_premarket()
+            else:
+                open_ok = is_regular_session()
+        else:
+            return False
+        if not open_ok:
+            return False
+        delay = rule.condition.min_session_elapsed_minutes
+        if delay is not None and session_open_window(now_et(), minutes=int(delay)):
+            return False
+        return True
 
     def _should_scan(self, config: RulesConfig) -> bool:
         if not any(
@@ -2950,6 +3120,7 @@ class MonitorEngine:
         if not session_late_window(
             "regular",
             hours=rule.condition.late_session_hours,
+            end_hours=rule.condition.late_session_end_hours,
         ):
             return []
         found = await client.regular_gainers(
@@ -4584,7 +4755,28 @@ class MonitorEngine:
 
     async def _emit_trend_matches(self, rule: Rule, quotes: list[Quote], state: dict) -> list[Alert]:
         fired: list[Alert] = []
+        # Rebound singles: entity (price−session open)/open must be > 0 before
+        # alert / 今日自选 / rule-group write (same bar as THS group filter).
+        entity_scores: dict[str, float] = {}
+        if _is_peak_rebound_rule(rule) and quotes:
+            entity_scores = await self._entity_changes(
+                [quote.symbol for quote in quotes], rule=rule
+            )
         for quote in quotes:
+            if _is_peak_rebound_rule(rule):
+                score = entity_scores.get(quote.symbol, float("-inf"))
+                if score <= 0:
+                    logger.info(
+                        "Rule %s matched %s but entity %s <= 0 — skip alert/THS",
+                        rule.id,
+                        quote.symbol,
+                        (
+                            f"{score:.1f}%"
+                            if score > float("-inf")
+                            else "n/a"
+                        ),
+                    )
+                    continue
             alert = await self._fire_alert(
                 rule,
                 quote,
@@ -5098,6 +5290,8 @@ class MonitorEngine:
             if not rule.enabled or _is_symbol_close_rule(rule) or _skips_ths_rule_group(rule):
                 continue
             names.extend(self._ths_group_names_for_rule(rule))
+        if config.group_watch.enabled and config.group_watch.group_name.strip():
+            names.append(config.group_watch.group_name.strip())
         session = self._ths_active_session()
         need_structure = not self._ths_groups_synced
         need_session_clear = bool(session) and self._ths_cleared_session_day.get(session) != day
@@ -5280,17 +5474,27 @@ class MonitorEngine:
                     # Peak top-N: group is only the current leaders, ranked high→low.
                     ordered = list(pin)
                 elif _sorts_ths_by_entity_change(rule):
-                    # 盘中熔断/50% 回落·回升四组：实体涨幅 > 0，再按 (现价−开盘)/开盘 高→低.
-                    scores = await self._entity_changes(members)
-                    ordered = sorted(
-                        (
-                            symbol
-                            for symbol in members
-                            if scores.get(symbol, float("-inf")) > 0
-                        ),
-                        key=lambda symbol: scores.get(symbol, float("-inf")),
-                        reverse=True,
-                    )
+                    # 实体涨幅 > 0，再按 (现价−时段开盘)/开盘 高→低.
+                    # If every score is missing (feed gap), keep members so alerts
+                    # still land in the rule group instead of only 今日自选.
+                    scores = await self._entity_changes(members, rule=rule)
+                    usable = [
+                        symbol
+                        for symbol in members
+                        if scores.get(symbol, float("-inf")) > float("-inf")
+                    ]
+                    if not usable:
+                        ordered = list(members)
+                    else:
+                        ordered = sorted(
+                            (
+                                symbol
+                                for symbol in members
+                                if scores.get(symbol, float("-inf")) > 0
+                            ),
+                            key=lambda symbol: scores.get(symbol, float("-inf")),
+                            reverse=True,
+                        )
                 elif _sorts_ths_by_peak_fade(rule):
                     peaks = self.store.peak_gains(day)
                     closes = await self._regular_close_changes(members)
@@ -5401,11 +5605,33 @@ class MonitorEngine:
             found = await client.snapshots(symbols)
         return {symbol: quote.change_pct for symbol, quote in (found or {}).items()}
 
-    async def _entity_changes(self, symbols: list[str]) -> dict[str, float]:
-        """Tonghuashun 实体涨幅% for regular-session group sorting."""
+    async def _entity_changes(
+        self, symbols: list[str], *, rule: Rule | None = None
+    ) -> dict[str, float]:
+        """Tonghuashun 实体涨幅% — regular uses daily open; AH uses 盘后开盘 (RTH close)."""
         client = self._trend_moomoo or self.moomoo
         if client is None or not symbols:
             return {}
+        if rule is not None and rule.condition.type is ConditionType.AFTERHOURS_GAIN:
+            found = await client.after_hours_quotes(symbols)
+            return {
+                symbol: entity_change_pct(
+                    quote.after_hours_price or quote.price,
+                    quote.regular_price or quote.prev_close,
+                )
+                for symbol, quote in (found or {}).items()
+            }
+        if rule is not None and rule.condition.type is ConditionType.PREMARKET_GAIN:
+            found = await client.premarket_quotes(symbols)
+            # 实体涨幅 = (现价 − 盘前开盘) / 盘前开盘; fall back to prior close
+            # when the feed has not published today's premarket open yet.
+            return {
+                symbol: entity_change_pct(
+                    quote.premarket_price or quote.price,
+                    quote.daily_open or quote.prev_close,
+                )
+                for symbol, quote in (found or {}).items()
+            }
         found = await client.snapshots(symbols)
         return {
             symbol: entity_change_pct(quote.price, quote.daily_open)

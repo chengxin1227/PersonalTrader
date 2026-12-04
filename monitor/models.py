@@ -64,12 +64,21 @@ class Condition(BaseModel):
     day_gain_tiers: list[DayGainTier] = Field(default_factory=list)
     recent_day_count: int = Field(default=5, ge=1)
     intraday_touch: bool = False
+    # When true with min_recent_day_change: pool from 盘中收盘涨幅, not intraday once-high.
+    # Session leg can still use intraday_touch (e.g. AH once +5% after a closing +100% day).
+    recent_day_close: bool = False
+    # When true, multi-day lookbacks may include the current ET date (default skips today).
+    recent_day_include_today: bool = False
     stable_minutes: Optional[int] = Field(default=None, ge=1)
     stable_low: Optional[float] = None
     stable_high: Optional[float] = None
     # None → second half of the session; otherwise last N hours before session end.
     late_session_hours: Optional[float] = Field(default=None, ge=0)
+    # Optional exclusive end: stop this many hours before session end (with late_session_hours).
+    late_session_end_hours: Optional[float] = Field(default=None, ge=0)
     late_session: str = "regular"
+    # Skip the first N minutes of the rule's session (e.g. AH from 16:15 when 15).
+    min_session_elapsed_minutes: Optional[int] = Field(default=None, ge=0)
     sudden_window_seconds: int = Field(default=60, ge=15)
     # Sudden discover band: session gain in [pool_min_change, pool_max_change].
     pool_min_change: Optional[float] = None
@@ -204,6 +213,8 @@ class ImportantReminderConfig(BaseModel):
     label: str
     rule_ids: list[str] = Field(default_factory=list)
     sync_watchlist: bool = False
+    # True → Pushover high priority (重点提醒); False → normal priority.
+    high_priority: bool = True
 
     @field_validator("key", "label")
     @classmethod
@@ -238,6 +249,43 @@ class ImportantConfig(BaseModel):
     reminders: list[ImportantReminderConfig] = Field(default_factory=list)
 
 
+class GroupWatchConfig(BaseModel):
+    """Monitor a Tonghuashun group: alert past each baseline-gain threshold.
+
+    Baselines are tagged by first-seen session — 盘中 adds are only watched in
+    盘中, 盘后 adds only in 盘后 (no cross-session monitoring).
+    """
+
+    enabled: bool = False
+    group_name: str = "今日重点"
+    # Each level fires once per symbol per session day (e.g. 15 then 30 then 50).
+    thresholds: list[float] = Field(default_factory=lambda: [15.0, 30.0, 50.0])
+    notify: str = "Important-reminder"
+    # Skip the first N minutes of regular session (09:30 ET), like rule min_session_elapsed.
+    min_session_elapsed_minutes: Optional[int] = Field(default=None, ge=0)
+
+    @field_validator("group_name", "notify")
+    @classmethod
+    def strip_required(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("cannot be empty")
+        return cleaned
+
+    @field_validator("thresholds")
+    @classmethod
+    def normalize_thresholds(cls, values: list[float]) -> list[float]:
+        cleaned = sorted({float(value) for value in values if float(value) > 0})
+        if not cleaned:
+            raise ValueError("thresholds must include at least one value > 0")
+        return cleaned
+
+    @property
+    def threshold_pct(self) -> float:
+        """Lowest threshold — kept for older call sites / summaries."""
+        return self.thresholds[0]
+
+
 class RulesConfig(BaseModel):
     poll_interval_seconds: int = Field(default=1, ge=1)
     scanner_interval_seconds: int = Field(default=1, ge=1)
@@ -248,6 +296,8 @@ class RulesConfig(BaseModel):
     stream_all_trades: bool = False
     watchlist: list[str] = Field(default_factory=list)
     important: ImportantConfig = Field(default_factory=ImportantConfig)
+    # Tonghuashun group → baseline gain monitor (regular session).
+    group_watch: GroupWatchConfig = Field(default_factory=GroupWatchConfig)
     rules: list[Rule] = Field(default_factory=list)
 
     @field_validator("rules", mode="before")

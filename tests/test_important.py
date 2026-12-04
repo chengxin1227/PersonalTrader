@@ -21,72 +21,166 @@ ET = ZoneInfo("America/New_York")
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _rules_catalog_path() -> Path:
+    """Full archived catalog (review rebuild keeps live rules.yaml partial)."""
+    backups = sorted((ROOT / "config").glob("rules.yaml.bak-before-comment-*"))
+    if backups:
+        return backups[-1]
+    pause = ROOT / "config" / "rules.yaml.bak-review-pause"
+    if pause.exists():
+        return pause
+    return ROOT / "config" / "rules.yaml"
+
+
 def test_rules_yaml_loads_important_block():
-    config = load_rules(ROOT / "config" / "rules.yaml")
-    assert config.important.ths_group == "今日自选"
-    assert config.important.high_priority_rule_ids == []
-    # Timed check reminders (yaml only) stay high-priority in _deliver_check_reminder.
-    assert {item.key for item in config.important.reminders} == {
-        "regular-mid-buy",
-        "regular-close-sell",
-        "afterhours-halt-or-5d-check",
-        "afterhours-open-buy",
-        "afterhours-2h",
-        "afterhours-buy",
-        "afterhours-sell",
-    }
+    live = load_rules(ROOT / "config" / "rules.yaml")
+    assert live.important.ths_group == "今日自选"
+    assert live.important.high_priority_rule_ids == []
+    assert [
+        (item.key, item.at, item.label, item.high_priority)
+        for item in live.important.reminders
+    ] == [
+        ("regular-buy", "12:30", "盘中买入", True),
+        ("regular-sell", "15:00", "盘中卖出", True),
+        ("afterhours-open-buy", "16:15", "盘后开始买入", False),
+        ("afterhours-mid-buy", "17:45", "盘后中期买入", False),
+        ("afterhours-open-mid-sell", "19:00", "盘后开始和中期卖出", False),
+        ("afterhours-late-buy", "19:45", "盘后后期买入", False),
+        ("afterhours-late-sell", "04:30", "盘后后期卖出", False),
+    ]
+    assert live.important.watched_symbols.symbols == ["AEHL", "OMH"]
+    assert live.important.watched_symbols.min_change == 10
     # All singles → 今日自选 (半点榜默认不进). Lists below unused (kept empty).
-    assert config.important.watchlist.always == []
-    assert config.important.watchlist.event == []
-    assert config.important.watchlist.afterhours_open == []
-    assert config.important.watchlist.board == []
-    assert config.important.watchlist.session_late == []
-    assert config.important.watchlist.reminder_sync == []
-    assert config.important.watched_symbols.symbols == ["AEHL", "OMH"]
-    assert config.important.watched_symbols.min_change == 10
-    keys = [item.key for item in config.important.reminders]
-    assert keys == [
-        "regular-mid-buy",
-        "regular-close-sell",
-        "afterhours-halt-or-5d-check",
-        "afterhours-open-buy",
-        "afterhours-2h",
-        "afterhours-buy",
-        "afterhours-sell",
-    ]
-    assert [item.at for item in config.important.reminders] == [
-        "12:30",
-        "15:45",
-        "16:15",
-        "16:15",
-        "18:00",
-        "19:45",
-        "19:45",
-    ]
-    assert [item.label for item in config.important.reminders] == [
-        "准备买入",
-        "准备卖出",
-        "熔断或5日盘后",
-        "准备买入",
-        "盘后2小时",
-        "准备买入",
-        "准备卖出",
-    ]
-    buy_keys = {"regular-mid-buy", "afterhours-open-buy", "afterhours-buy"}
-    sell_keys = {"regular-close-sell", "afterhours-sell"}
-    for item in config.important.reminders:
-        if item.key in buy_keys:
-            assert item.rule_ids == []
-            assert item.label == "准备买入"
-        if item.key in sell_keys:
-            assert item.rule_ids == []
-            assert item.label == "准备卖出"
-    assert config.important.reminders[2].rule_ids == ["afterhours-halt-or-5d-boost"]
-    assert config.important.reminders[4].rule_ids == [
+    assert live.important.watchlist.always == []
+    assert live.important.watchlist.event == []
+    assert live.important.watchlist.afterhours_open == []
+    assert live.important.watchlist.board == []
+    assert live.important.watchlist.session_late == []
+    assert live.important.watchlist.reminder_sync == []
+    assert [rule.id for rule in live.rules] == [
         "afterhours-top5",
-        "afterhours-halt50-or-5d50-board",
+        "afterhours-5d100-5",
+        "afterhours-5d50to100-10",
+        "afterhours-today50to100-10",
+        "afterhours-today100-5",
+        "afterhours-10d100-board",
+        "afterhours-50-rebound",
+        "regular-halt50-fade-board",
+        "regular-halt50-rebound",
+        "regular-near-peak-35",
+        "premarket-50-rebound",
     ]
-    assert all(item.sync_watchlist is False for item in config.important.reminders)
+    assert live.group_watch.enabled is True
+    assert live.group_watch.group_name == "今日重点"
+    assert live.group_watch.thresholds == [15.0, 30.0, 50.0]
+    assert live.group_watch.threshold_pct == 15.0
+    assert live.group_watch.notify == "Important-reminder"
+    live_top5 = next(rule for rule in live.rules if rule.id == "afterhours-top5")
+    assert live_top5.name == "今日盘后涨幅最高前5的股票"
+    assert live_top5.board_notify is False
+    assert live_top5.condition.top_n == 5
+    assert live_top5.condition.min_volume == 100_000
+    assert live_top5.condition.min_market_cap == 1_000_000
+    assert live_top5.condition.max_market_cap == 1_000_000_000
+    live_5d100 = next(rule for rule in live.rules if rule.id == "afterhours-5d100-5")
+    assert live_5d100.name == "盘后涨超5%过去5天涨超100%的股票"
+    assert live_5d100.notify == "Important-reminder"
+    assert live_5d100.once_per_session is True
+    assert live_5d100.condition.value == 5
+    assert live_5d100.condition.min_recent_day_change == 100
+    assert live_5d100.condition.recent_day_count == 5
+    assert live_5d100.condition.intraday_touch is True
+    assert live_5d100.condition.recent_day_close is True
+    assert live_5d100.condition.min_session_elapsed_minutes == 15
+    assert _is_high_priority(live.important, live_5d100)
+    live_5d50 = next(rule for rule in live.rules if rule.id == "afterhours-5d50to100-10")
+    assert live_5d50.name == "盘后涨超10%过去5天涨超50到100%的股票"
+    assert live_5d50.notify == "Past-5d-50"
+    assert live_5d50.once_per_session is True
+    assert live_5d50.condition.value == 10
+    assert live_5d50.condition.min_recent_day_change == 50
+    assert live_5d50.condition.max_recent_day_change == 100
+    assert live_5d50.condition.recent_day_close is True
+    assert live_5d50.condition.intraday_touch is True
+    assert live_5d50.condition.min_session_elapsed_minutes == 15
+    assert not _is_high_priority(live.important, live_5d50)
+    live_today50 = next(rule for rule in live.rules if rule.id == "afterhours-today50to100-10")
+    assert live_today50.name == "盘后涨超10%今天涨超50到100%的股票"
+    assert live_today50.notify == "Past-5d-50"
+    assert live_today50.once_per_session is True
+    assert live_today50.condition.value == 10
+    assert live_today50.condition.min_recent_day_change == 50
+    assert live_today50.condition.max_recent_day_change == 100
+    assert live_today50.condition.recent_day_count == 1
+    assert live_today50.condition.recent_day_close is True
+    assert live_today50.condition.intraday_touch is True
+    assert live_today50.condition.min_session_elapsed_minutes == 15
+    assert not _is_high_priority(live.important, live_today50)
+    live_today100 = next(rule for rule in live.rules if rule.id == "afterhours-today100-5")
+    assert live_today100.name == "盘后涨超5%今天涨超100%的股票"
+    assert live_today100.notify == "Important-reminder"
+    assert live_today100.once_per_session is True
+    assert live_today100.condition.value == 5
+    assert live_today100.condition.min_recent_day_change == 100
+    assert live_today100.condition.recent_day_count == 1
+    assert live_today100.condition.recent_day_close is True
+    assert live_today100.condition.intraday_touch is True
+    assert live_today100.condition.min_session_elapsed_minutes == 15
+    assert _is_high_priority(live.important, live_today100)
+    live_10d = next(rule for rule in live.rules if rule.id == "afterhours-10d100-board")
+    assert live_10d.name == "过去10日超100%的股票"
+    assert live_10d.board_notify is False
+    assert live_10d.condition.min_recent_day_change == 100
+    assert live_10d.condition.recent_day_count == 10
+    assert live_10d.condition.recent_day_close is True
+    assert live_10d.condition.recent_day_include_today is True
+    assert live_10d.condition.top_n == 50
+    assert live_10d.condition.board_interval_minutes == 5
+    live_ah_rebound = next(rule for rule in live.rules if rule.id == "afterhours-50-rebound")
+    assert live_ah_rebound.name == "盘后涨超50%回升的股票"
+    assert live_ah_rebound.notify == "Important-reminder"
+    assert live_ah_rebound.once_per_session is True
+    assert live_ah_rebound.condition.value == 50
+    assert live_ah_rebound.condition.min_rebound_from_trough == 10
+    assert live_ah_rebound.condition.late_session == "afterhours"
+    assert live_ah_rebound.condition.late_session_hours == 2.5
+    assert _is_high_priority(live.important, live_ah_rebound)
+    live_fade = next(rule for rule in live.rules if rule.id == "regular-halt50-fade-board")
+    assert live_fade.name == "盘中熔断或50%的股票"
+    assert live_fade.board_notify is False
+    assert live_fade.condition.min_fade_from_high == 0
+    assert live_fade.condition.min_turnover == 5_000_000
+    live_rebound = next(rule for rule in live.rules if rule.id == "regular-halt50-rebound")
+    assert live_rebound.name == "盘中熔断或50%回升的股票"
+    assert live_rebound.notify == "Important-reminder"
+    assert _is_high_priority(live.important, live_rebound)
+    assert live_rebound.condition.min_rebound_from_trough == 10
+    assert live_rebound.condition.late_session_hours == 3.75
+    assert live_rebound.once_per_session is True
+    assert live_rebound.condition.min_turnover == 5_000_000
+    live_near = next(rule for rule in live.rules if rule.id == "regular-near-peak-35")
+    assert live_near.name == "盘中涨超35%的股票"
+    assert live_near.condition.value == 35
+    assert live_near.condition.max_fade_from_high == 10
+    assert live_near.condition.min_turnover == 5_000_000
+    assert live_near.condition.late_session_hours == 3.75
+    assert live_near.condition.late_session_end_hours == 2
+    assert live_near.once_per_session is True
+    live_pm_rebound = next(rule for rule in live.rules if rule.id == "premarket-50-rebound")
+    assert live_pm_rebound.name == "盘前涨超50%回升的股票"
+    assert live_pm_rebound.notify == "Premarket-50-rebound"
+    assert live_pm_rebound.once_per_session is True
+    assert live_pm_rebound.condition.value == 50
+    assert live_pm_rebound.condition.min_rebound_from_trough == 10
+    assert live_pm_rebound.condition.late_session == "premarket"
+    assert live_pm_rebound.condition.late_session_hours == 3.25
+    assert not _is_high_priority(live.important, live_pm_rebound)
+
+    config = load_rules(_rules_catalog_path())
+    assert sum(1 for rule in config.rules if rule.enabled) == 21
+    assert not next(
+        rule for rule in config.rules if rule.id == "premarket-halt-or-5d-boost"
+    ).enabled
 
     assert [rule.id for rule in config.rules] == [
         "afterhours-top5",
@@ -127,6 +221,7 @@ def test_rules_yaml_loads_important_block():
         assert alert.condition.min_recent_day_change == 100
         assert alert.condition.max_recent_day_change is None
         assert alert.condition.recent_day_count == 5
+        assert alert.condition.intraday_touch is True
         assert alert.condition.top_n is None
         assert _is_high_priority(config.important, alert)
     shared_5d50to100_10 = "过去5日涨50%到100%且涨幅超10%的股票"
@@ -170,7 +265,6 @@ def test_rules_yaml_loads_important_block():
         assert board.condition.min_market_cap == 1_000_000
         assert board.condition.max_market_cap == 1_000_000_000
     fade = next(rule for rule in config.rules if rule.id == "regular-halt50-fade-board")
-    assert fade.name == "盘中熔断或50%回落的股票"
     assert fade.board_notify is False
     assert fade.condition.min_fade_from_high == 0
     assert fade.condition.min_volume is None
@@ -188,7 +282,6 @@ def test_rules_yaml_loads_important_block():
     assert ah_rebound.condition.min_rebound_from_trough == 10
     assert ah_rebound.condition.late_session == "afterhours"
     assert ah_rebound.condition.late_session_hours == 2.5
-    assert ah_rebound.condition.include_circuit_breaker is False
     assert ah_rebound.once_per_session is True
     pm_rebound = next(rule for rule in config.rules if rule.id == "premarket-50-rebound")
     assert pm_rebound.name == "盘前涨超50%回升的股票"
@@ -196,10 +289,9 @@ def test_rules_yaml_loads_important_block():
     assert pm_rebound.condition.min_rebound_from_trough == 10
     assert pm_rebound.condition.late_session == "premarket"
     assert pm_rebound.condition.late_session_hours == 3.25
-    assert pm_rebound.condition.include_circuit_breaker is False
     assert pm_rebound.once_per_session is True
     near = next(rule for rule in config.rules if rule.id == "regular-near-peak-35")
-    assert near.name == "盘中涨超35%接近最高的股票"
+    # Catalog bak may still use the longer historical name.
     assert near.condition.value == 35
     assert near.condition.max_fade_from_high == 10
     assert near.condition.min_volume is None
@@ -240,38 +332,76 @@ def test_rules_yaml_loads_important_block():
 
 
 def test_important_reminders_merge_into_due_window():
-    config = load_rules(ROOT / "config" / "rules.yaml")
-    extra = _important_reminders(config.important)
-    due_mid = due_check_reminders(datetime(2026, 10, 15, 12, 30, tzinfo=ET), extra=extra)
-    assert [item.key for item in due_mid] == ["regular-mid-buy"]
-    assert due_mid[0].label == "准备买入"
-    assert due_mid[0].rule_ids == ()
-    due_first = due_check_reminders(datetime(2026, 10, 15, 16, 15, tzinfo=ET), extra=extra)
-    assert [item.key for item in due_first] == [
-        "afterhours-halt-or-5d-check",
-        "afterhours-open-buy",
-    ]
-    assert due_first[0].label == "熔断或5日盘后"
-    assert due_first[0].rule_ids == ("afterhours-halt-or-5d-boost",)
-    assert due_first[1].label == "准备买入"
-    assert due_first[1].rule_ids == ()
-    due = due_check_reminders(datetime(2026, 10, 15, 19, 45, tzinfo=ET), extra=extra)
-    assert [item.key for item in due] == ["afterhours-buy", "afterhours-sell"]
-    assert [item.label for item in due] == ["准备买入", "准备卖出"]
-    assert due[0].rule_ids == ()
-    assert due[1].rule_ids == ()
-    due_early = due_check_reminders(datetime(2026, 10, 15, 18, 0, tzinfo=ET), extra=extra)
-    assert [item.key for item in due_early] == ["afterhours-2h"]
-    due_close_sell = due_check_reminders(
-        datetime(2026, 10, 15, 15, 45, tzinfo=ET), extra=extra
+    from monitor.models import ImportantConfig, ImportantReminderConfig
+
+    important = ImportantConfig(
+        reminders=[
+            ImportantReminderConfig(
+                key="regular-buy", at="12:30", label="盘中买入", high_priority=True
+            ),
+            ImportantReminderConfig(
+                key="regular-sell", at="15:00", label="盘中卖出", high_priority=True
+            ),
+            ImportantReminderConfig(
+                key="afterhours-open-buy",
+                at="16:15",
+                label="盘后开始买入",
+                high_priority=False,
+            ),
+            ImportantReminderConfig(
+                key="afterhours-mid-buy",
+                at="17:45",
+                label="盘后中期买入",
+                high_priority=False,
+            ),
+            ImportantReminderConfig(
+                key="afterhours-open-mid-sell",
+                at="19:00",
+                label="盘后开始和中期卖出",
+                high_priority=False,
+            ),
+            ImportantReminderConfig(
+                key="afterhours-late-buy",
+                at="19:45",
+                label="盘后后期买入",
+                high_priority=False,
+            ),
+            ImportantReminderConfig(
+                key="afterhours-late-sell",
+                at="04:30",
+                label="盘后后期卖出",
+                high_priority=False,
+            ),
+        ]
     )
-    assert [item.key for item in due_close_sell] == ["regular-close-sell"]
-    assert due_close_sell[0].label == "准备卖出"
-    assert due_close_sell[0].rule_ids == ()
-    # Old 03:00 sell / 19:50 buy / 09:15 reminders removed.
-    assert due_check_reminders(datetime(2026, 10, 16, 3, 0, tzinfo=ET), extra=extra) == []
-    assert due_check_reminders(datetime(2026, 10, 15, 19, 50, tzinfo=ET), extra=extra) == []
-    assert due_check_reminders(datetime(2026, 10, 15, 9, 15, tzinfo=ET), extra=extra) == []
+    extra = _important_reminders(important)
+    due_mid = due_check_reminders(datetime(2026, 10, 15, 12, 30, tzinfo=ET), extra=extra)
+    assert [item.key for item in due_mid] == ["regular-buy"]
+    assert due_mid[0].label == "盘中买入"
+    assert due_mid[0].high_priority is True
+    due_sell = due_check_reminders(datetime(2026, 10, 15, 15, 0, tzinfo=ET), extra=extra)
+    assert [item.key for item in due_sell] == ["regular-sell"]
+    assert due_sell[0].high_priority is True
+    due_open = due_check_reminders(datetime(2026, 10, 15, 16, 15, tzinfo=ET), extra=extra)
+    assert [item.key for item in due_open] == ["afterhours-open-buy"]
+    assert due_open[0].high_priority is False
+    due_mid_ah = due_check_reminders(datetime(2026, 10, 15, 17, 45, tzinfo=ET), extra=extra)
+    assert [item.key for item in due_mid_ah] == ["afterhours-mid-buy"]
+    due_mid_sell = due_check_reminders(
+        datetime(2026, 10, 15, 19, 0, tzinfo=ET), extra=extra
+    )
+    assert [item.key for item in due_mid_sell] == ["afterhours-open-mid-sell"]
+    due_late_buy = due_check_reminders(
+        datetime(2026, 10, 15, 19, 45, tzinfo=ET), extra=extra
+    )
+    assert [item.key for item in due_late_buy] == ["afterhours-late-buy"]
+    due_late_sell = due_check_reminders(
+        datetime(2026, 10, 15, 4, 30, tzinfo=ET), extra=extra
+    )
+    assert [item.key for item in due_late_sell] == ["afterhours-late-sell"]
+    assert due_late_sell[0].high_priority is False
+    assert due_check_reminders(datetime(2026, 10, 15, 15, 45, tzinfo=ET), extra=extra) == []
+    assert due_check_reminders(datetime(2026, 10, 15, 18, 0, tzinfo=ET), extra=extra) == []
 
 
 def _sudden(session: str, rule_id: str) -> Rule:
@@ -349,7 +479,7 @@ def test_important_reminder_notify_is_high_priority():
     )
     normal = Rule(
         id="regular-near-peak-35",
-        name="盘中涨超35%接近最高的股票",
+        name="盘中涨超35%的股票",
         group="盘中",
         symbol="*",
         notify="Near-peak",

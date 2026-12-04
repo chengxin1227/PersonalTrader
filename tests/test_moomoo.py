@@ -98,6 +98,8 @@ def test_premarket_quote_uses_the_premarket_print():
             "pre_volume": 180000,
             "after_price": 1.4,
             "after_change_rate": 8.5,
+            "open_price": 1.4,
+            "prev_close_price": 1.4124,
         }
     )
     assert quote is not None
@@ -108,6 +110,21 @@ def test_premarket_quote_uses_the_premarket_print():
     assert quote.premarket_change_pct == 6.2
     assert quote.after_hours_price == 1.4
     assert quote.after_hours_change_pct == 8.5
+    assert quote.daily_open == 1.4
+    assert quote.prev_close == pytest.approx(1.4124)
+    # When the feed omits prior close, derive it from pre_price + pre_change_rate.
+    derived = quote_from_premarket(
+        {
+            "code": "US.MI",
+            "name": "NFT Ltd",
+            "pre_price": 1.5,
+            "pre_change_rate": 50.0,
+            "pre_volume": 180000,
+        }
+    )
+    assert derived is not None
+    assert derived.prev_close == pytest.approx(1.0)
+    assert derived.daily_open is None
     assert quote_from_premarket({"code": "US.MI", "pre_price": 1.5}) is None
 
 

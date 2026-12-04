@@ -322,6 +322,12 @@ def quote_from_premarket(row: dict[str, Any]) -> Quote | None:
     volume = _float(row.get("pre_volume"))
     after_price = _float(row.get("after_price"))
     pre_high = _float(row.get("pre_high_price"))
+    # Snapshot open during premarket is the 盘前开盘 used for 实体涨幅.
+    daily_open = _float(row.get("open_price"))
+    prev_close = _float(row.get("prev_close_price"))
+    if prev_close is None and change != -100:
+        # pre_change_rate is vs prior close when the feed omits prev_close_price.
+        prev_close = price / (1.0 + change / 100.0)
     band = after_hours_range_pct(
         price,
         change,
@@ -336,6 +342,8 @@ def quote_from_premarket(row: dict[str, Any]) -> Quote | None:
         company=name or None,
         price=price,
         change_pct=change,
+        daily_open=daily_open if daily_open and daily_open > 0 else None,
+        prev_close=prev_close if prev_close and prev_close > 0 else None,
         premarket_price=price,
         premarket_high=pre_high if pre_high and pre_high > 0 else None,
         premarket_change_pct=change,

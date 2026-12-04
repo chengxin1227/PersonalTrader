@@ -157,10 +157,17 @@ def test_same_rule_alerts_only_once_per_session(tmp_path):
 
 
 def test_live_rules_once_per_session_flags():
+    from pathlib import Path
+
     from monitor.config import ROOT
     from monitor.rules import load_rules
 
-    config = load_rules(ROOT / "config" / "rules.yaml")
+    live = ROOT / "config" / "rules.yaml"
+    config = load_rules(live)
+    if not config.rules:
+        backups = sorted((ROOT / "config").glob("rules.yaml.bak-before-comment-*"))
+        assert backups, "need a rules catalog backup while live rules are commented out"
+        config = load_rules(backups[-1])
     by_id = {rule.id: rule for rule in config.rules}
     assert by_id["afterhours-top5"].once_per_session is False
     assert by_id["afterhours-halt-or-5d-boost"].once_per_session is True

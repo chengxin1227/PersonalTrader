@@ -61,6 +61,8 @@ class Store:
         self._new_highs: dict[str, Any] | None = None
         self._trend_watch_path = data_dir / "trend_watch.json"
         self._trend_watch: dict[str, Any] | None = None
+        self._group_watch_baselines_path = data_dir / "group_watch_baselines.json"
+        self._group_watch_baselines: dict[str, Any] | None = None
         data_dir.mkdir(parents=True, exist_ok=True)
 
     def load_state(self) -> dict[str, Any]:
@@ -819,3 +821,114 @@ class Store:
             change_pct=change_pct,
             fired_at=_now(),
         )
+
+    def _load_group_watch_baselines(self) -> dict[str, Any]:
+        if self._group_watch_baselines is None:
+            if self._group_watch_baselines_path.exists():
+                try:
+                    self._group_watch_baselines = json.loads(
+                        self._group_watch_baselines_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, ValueError):
+                    self._group_watch_baselines = {}
+            else:
+                self._group_watch_baselines = {}
+        return self._group_watch_baselines
+
+    def _save_group_watch_baselines(self) -> None:
+        payload = self._load_group_watch_baselines()
+        _atomic_write_json(self._group_watch_baselines_path, payload)
+
+    def group_watch_baseline_price(
+        self, group: str, symbol: str, *, session: str | None = None
+    ) -> float | None:
+        """Baseline price for a symbol; optional session must match first-seen session."""
+        groups = self._load_group_watch_baselines()
+        entry = (groups.get(group.strip()) or {}).get(symbol.strip().upper())
+        if not isinstance(entry, dict):
+            return None
+        if session is not None:
+            entry_session = str(entry.get("session") or "盘中").strip()
+            if entry_session != session.strip():
+                return None
+        price = entry.get("baseline_price")
+        try:
+            value = float(price)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def sync_group_watch_baselines(
+        self,
+        group: str,
+        members: list[str],
+        prices: dict[str, float],
+        *,
+        session: str,
+        when: datetime | None = None,
+    ) -> dict[str, float]:
+        """Add baselines for new members, drop removed ones, keep existing.
+
+        Each baseline is tagged with the session when the symbol was first seen
+        (盘中 / 盘后). Monitoring only returns baselines for that same session —
+        a 盘中 add is never watched in 盘后, and vice versa. Removing then
+        re-adding resets the baseline and session. New members need a positive
+        price in ``prices``; otherwise they wait until a later poll.
+        """
+        stamp = when or _now()
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        session_key = session.strip()
+        if not session_key:
+            raise ValueError("session is required")
+        group_key = group.strip()
+        want = {
+            symbol.strip().upper()
+            for symbol in members
+            if symbol and str(symbol).strip()
+        }
+        groups = self._load_group_watch_baselines()
+        current = groups.setdefault(group_key, {})
+        if not isinstance(current, dict):
+            current = {}
+            groups[group_key] = current
+        changed = False
+        for symbol in list(current):
+            if symbol not in want:
+                del current[symbol]
+                changed = True
+            else:
+                # Legacy rows (before session tagging) default to 盘中.
+                entry = current.get(symbol)
+                if isinstance(entry, dict) and not entry.get("session"):
+                    entry["session"] = "盘中"
+                    changed = True
+        for symbol in want:
+            if symbol in current:
+                continue
+            price = prices.get(symbol)
+            if price is None or price <= 0:
+                continue
+            current[symbol] = {
+                "baseline_price": float(price),
+                "first_seen_at": stamp.isoformat(),
+                "session": session_key,
+            }
+            changed = True
+        if changed:
+            self._save_group_watch_baselines()
+        out: dict[str, float] = {}
+        for symbol in want:
+            entry = current.get(symbol)
+            if not isinstance(entry, dict):
+                continue
+            entry_session = str(entry.get("session") or "盘中").strip()
+            if entry_session != session_key:
+                continue
+            try:
+                value = float(entry.get("baseline_price"))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                out[symbol] = value
+        return out

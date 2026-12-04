@@ -160,11 +160,20 @@ CHECK_REMINDER_NOTIFY = "Important-reminder"
 class CheckReminder:
     """A once-a-day prompt to review the named rules."""
 
-    def __init__(self, key: str, at: time, rule_ids: tuple[str, ...], label: str) -> None:
+    def __init__(
+        self,
+        key: str,
+        at: time,
+        rule_ids: tuple[str, ...],
+        label: str,
+        *,
+        high_priority: bool = True,
+    ) -> None:
         self.key = key
         self.at = at
         self.rule_ids = rule_ids
         self.label = label
+        self.high_priority = high_priority
 
 
 # Built-in schedule empty — timed check reminders come from config/rules.yaml.
@@ -209,12 +218,15 @@ def session_late_window(
     session: str | None,
     moment: datetime | None = None,
     hours: float | None = None,
+    end_hours: float | None = None,
 ) -> bool:
     """True during the second half of 盘前 / 盘中 / 盘后.
 
     Default (hours=None): half the full session —
     premarket 06:45–09:30, regular 12:45–16:00, after-hours 18:00–20:00 (ET).
-    If ``hours`` is set, use the last that many hours instead.
+    If ``hours`` is set, window starts that many hours before session end.
+    If ``end_hours`` is set, window stops that many hours before session end
+    (e.g. regular hours=3.75, end_hours=2 → 12:15–14:00 ET / ≈06:15–08:00 NZ).
     """
     current = now_et(moment)
     if current.weekday() >= 5:
@@ -242,7 +254,13 @@ def session_late_window(
         late_start = session_end - (session_end - session_start) / 2
     else:
         late_start = session_end - timedelta(hours=hours)
-    return current >= late_start
+    if current < late_start:
+        return False
+    if end_hours is not None:
+        late_end = session_end - timedelta(hours=end_hours)
+        if current >= late_end:
+            return False
+    return True
 
 
 def afterhours_late_window(

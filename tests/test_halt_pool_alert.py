@@ -863,7 +863,7 @@ def test_regular_include_circuit_breaker_drives_halt_record(tmp_path):
     """Fade/rebound-only config (no require_circuit_breaker) still runs Halt check."""
     fade = Rule(
         id="regular-halt50-fade-board",
-        name="盘中熔断或50%回落的股票",
+        name="盘中熔断或50%的股票",
         symbol="*",
         enabled=True,
         condition=Condition(

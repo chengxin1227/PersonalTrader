@@ -428,6 +428,12 @@ def test_entity_change_pct_matches_tonghuashun():
         symbol="*",
         condition=Condition(type=ConditionType.REGULAR_GAIN, value=0),
     )
+    pm_rebound = Rule(
+        id="premarket-50-rebound",
+        name="盘前涨超50%回升的股票",
+        symbol="*",
+        condition=Condition(type=ConditionType.PREMARKET_GAIN, value=50),
+    )
     other = Rule(
         id="regular-5d100-board",
         name="other",
@@ -436,6 +442,7 @@ def test_entity_change_pct_matches_tonghuashun():
     )
     assert _sorts_ths_by_entity_change(fade)
     assert _sorts_ths_by_entity_change(rebound)
+    assert _sorts_ths_by_entity_change(pm_rebound)
     assert not _sorts_ths_by_entity_change(other)
     # Groups keep only 实体涨幅 > 0, ranked high→low.
     members = ["UP", "FLAT", "DOWN"]
@@ -763,6 +770,42 @@ def _day_spike_rule(session: ConditionType) -> Rule:
     )
 
 
+def test_5d100_5_intraday_touch_allows_once_high():
+    """Once session high clears +5%, current fade still matches when intraday_touch."""
+    rule = Rule(
+        id="premarket-5d100-5",
+        name="过去5日超100%且涨幅超5%的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.PREMARKET_GAIN,
+            value=5,
+            min_volume=10_000,
+            min_recent_day_change=100,
+            recent_day_count=5,
+            intraday_touch=True,
+        ),
+    )
+    quote = _quote(volume=10_001)
+    quote.change_pct = -3.6
+    quote.session_high_pct = 5.2
+    quote.recent_day_spike = True
+    quote.recent_day_gain_floors = [100.0]
+    assert evaluate_premarket_scan(
+        rule, quote, market_cap=None, in_premarket=True, cap_filtered=True
+    ).matched
+    quote.session_high_pct = 4.9
+    assert not evaluate_premarket_scan(
+        rule, quote, market_cap=None, in_premarket=True, cap_filtered=True
+    ).matched
+    # Without the flag, current must still clear.
+    strict = rule.model_copy(deep=True)
+    strict.condition.intraday_touch = False
+    quote.session_high_pct = 5.2
+    assert not evaluate_premarket_scan(
+        strict, quote, market_cap=None, in_premarket=True, cap_filtered=True
+    ).matched
+
+
 def test_recent_day_spike_requires_session_gain_volume_and_a_prior_day():
     rule = _day_spike_rule(ConditionType.AFTERHOURS_GAIN)
     quote = _quote(volume=100_001)
@@ -1027,7 +1070,7 @@ def test_peak_fade_board_is_not_a_single_fade_rule():
 
     rule = Rule(
         id="regular-halt50-fade-board",
-        name="盘中熔断或50%回落的股票",
+        name="盘中熔断或50%的股票",
         symbol="*",
         condition=Condition(
             type=ConditionType.REGULAR_GAIN,
@@ -1271,12 +1314,301 @@ def test_peak_rebound_tracks_trough_before_late_window(tmp_path):
     asyncio.run(run())
 
 
+def test_peak_rebound_skips_alert_when_entity_not_positive(tmp_path):
+    """Rebound match with entity ≤0 must not fire or write 今日自选."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from monitor.config import Settings
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+    from monitor.store import Store
+
+    store = Store(tmp_path)
+    settings = Settings(data_dir=tmp_path, rules_path=tmp_path / "rules.yaml")
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.settings = settings
+    engine.verbose = False
+    engine.moomoo = None
+    engine._trend_moomoo = None
+    engine._ths_tasks = set()
+    engine.ths = type("THS", (), {"configured": False})()
+
+    rule = Rule(
+        id="afterhours-50-rebound",
+        name="盘后涨超50%回升的股票",
+        symbol="*",
+        notify="Important-reminder",
+        once_per_session=True,
+        condition=Condition(
+            type=ConditionType.AFTERHOURS_GAIN,
+            value=50,
+            min_rebound_from_trough=10,
+            late_session="afterhours",
+            late_session_hours=2.5,
+            min_volume=10_000,
+        ),
+    )
+    # NXAT-style: rebound match but price still below AH open (entity negative).
+    quote = Quote(
+        symbol="NXAT",
+        price=0.3861,
+        change_pct=-12.1,
+        after_hours_price=0.3861,
+        regular_price=0.45,
+        volume=50_000,
+    )
+    state: dict = {}
+    fire = AsyncMock(return_value=None)
+    engine._fire_alert = fire
+
+    async def run() -> None:
+        engine._entity_changes = AsyncMock(return_value={"NXAT": -14.2})
+        fired = await engine._emit_trend_matches(rule, [quote], state)
+        assert fired == []
+        fire.assert_not_awaited()
+
+        engine._entity_changes = AsyncMock(return_value={"NXAT": float("-inf")})
+        fired = await engine._emit_trend_matches(rule, [quote], state)
+        assert fired == []
+        fire.assert_not_awaited()
+
+        engine._entity_changes = AsyncMock(return_value={"NXAT": 5.0})
+        fake_alert = object()
+        fire.return_value = fake_alert
+        fired = await engine._emit_trend_matches(rule, [quote], state)
+        assert fired == [fake_alert]
+        fire.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_group_watch_alerts_on_baseline_gain(tmp_path):
+    """THS group members alert when price rises >threshold from first-seen baseline."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from monitor.config import Settings
+    from monitor.engine import MonitorEngine
+    from monitor.models import GroupWatchConfig, Quote, RulesConfig
+    from monitor.store import Store
+
+    store = Store(tmp_path)
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.settings = Settings(data_dir=tmp_path)
+    engine.verbose = False
+    engine.moomoo = object()
+    engine._lock = asyncio.Lock()
+    engine._ths_lock = asyncio.Lock()
+    engine.ths = MagicMock()
+    engine.ths.configured = True
+    engine.ths.group_symbols = AsyncMock(return_value=["SPWR"])
+    engine._drain_client_problem = AsyncMock()
+    fire = AsyncMock(return_value=None)
+    engine._fire_alert = fire
+
+    config = RulesConfig(
+        group_watch=GroupWatchConfig(
+            enabled=True,
+            group_name="今日重点",
+            thresholds=[15, 30, 50],
+            notify="Important-reminder",
+        )
+    )
+
+    async def run() -> None:
+        # First poll: establish baseline at $2, no alert yet.
+        with (
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+            patch.object(
+                engine,
+                "_moomoo_snapshots",
+                new=AsyncMock(
+                    return_value={
+                        "SPWR": Quote(symbol="SPWR", price=2.0, change_pct=5.0),
+                    }
+                ),
+            ),
+        ):
+            await engine._run_group_watch(config)
+        assert store.group_watch_baseline_price("今日重点", "SPWR", session="盘中") == 2.0
+        fire.assert_not_awaited()
+
+        # +10% from baseline — below first threshold.
+        with (
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+            patch.object(
+                engine,
+                "_moomoo_snapshots",
+                new=AsyncMock(
+                    return_value={
+                        "SPWR": Quote(symbol="SPWR", price=2.2, change_pct=10.0),
+                    }
+                ),
+            ),
+        ):
+            await engine._run_group_watch(config)
+        fire.assert_not_awaited()
+
+        # +25% → only the 15% tier fires.
+        with (
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+            patch.object(
+                engine,
+                "_moomoo_snapshots",
+                new=AsyncMock(
+                    return_value={
+                        "SPWR": Quote(symbol="SPWR", price=2.5, change_pct=15.0),
+                    }
+                ),
+            ),
+        ):
+            await engine._run_group_watch(config)
+        fire.assert_awaited_once()
+        args = fire.await_args
+        assert args.args[0].id == "group-watch-baseline-15"
+        assert args.args[0].skip_ths_group is True
+        assert args.args[1].symbol == "SPWR"
+        assert args.args[1].change_pct == 25.0
+        assert args.kwargs["extra"]["group_watch_threshold"] == 15.0
+
+        # +55% → 30% and 50% tiers fire (15 already once_per_session if state tracked;
+        # here _fire_alert is mocked so both remaining tiers are attempted).
+        fire.reset_mock()
+        with (
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+            patch.object(
+                engine,
+                "_moomoo_snapshots",
+                new=AsyncMock(
+                    return_value={
+                        "SPWR": Quote(symbol="SPWR", price=3.1, change_pct=40.0),
+                    }
+                ),
+            ),
+        ):
+            await engine._run_group_watch(config)
+        assert fire.await_count == 3
+        fired_ids = [call.args[0].id for call in fire.await_args_list]
+        assert fired_ids == [
+            "group-watch-baseline-15",
+            "group-watch-baseline-30",
+            "group-watch-baseline-50",
+        ]
+        assert fire.await_args_list[1].kwargs["extra"]["group_watch_threshold"] == 30.0
+        assert fire.await_args_list[2].kwargs["extra"]["group_watch_threshold"] == 50.0
+
+        # 盘中加入的票，盘后不监测、也不另建盘后基准。
+        fire.reset_mock()
+        with (
+            patch("monitor.engine.is_regular_session", return_value=False),
+            patch("monitor.engine.is_afterhours", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+        ):
+            engine.moomoo = MagicMock()
+            engine.moomoo.after_hours_quotes = AsyncMock(
+                return_value={
+                    "SPWR": Quote(
+                        symbol="SPWR",
+                        price=4.0,
+                        after_hours_price=4.0,
+                        change_pct=20.0,
+                    ),
+                }
+            )
+            await engine._run_group_watch(config)
+        fire.assert_not_awaited()
+        assert store.group_watch_baseline_price("今日重点", "SPWR", session="盘中") == 2.0
+        assert store.group_watch_baseline_price("今日重点", "SPWR", session="盘后") is None
+
+        # Remove then re-add during 盘后 → 盘后基准；只在盘后提醒。
+        fire.reset_mock()
+        engine.ths.group_symbols = AsyncMock(return_value=[])
+        with (
+            patch("monitor.engine.is_regular_session", return_value=False),
+            patch("monitor.engine.is_afterhours", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+        ):
+            engine.moomoo.after_hours_quotes = AsyncMock(return_value={})
+            await engine._run_group_watch(config)
+        assert store.group_watch_baseline_price("今日重点", "SPWR") is None
+
+        engine.ths.group_symbols = AsyncMock(return_value=["SPWR"])
+        with (
+            patch("monitor.engine.is_regular_session", return_value=False),
+            patch("monitor.engine.is_afterhours", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+        ):
+            engine.moomoo.after_hours_quotes = AsyncMock(
+                return_value={
+                    "SPWR": Quote(
+                        symbol="SPWR",
+                        price=2.5,
+                        after_hours_price=2.5,
+                        change_pct=5.0,
+                    ),
+                }
+            )
+            await engine._run_group_watch(config)
+        assert store.group_watch_baseline_price("今日重点", "SPWR", session="盘后") == 2.5
+        fire.assert_not_awaited()
+
+        with (
+            patch("monitor.engine.is_regular_session", return_value=False),
+            patch("monitor.engine.is_afterhours", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+        ):
+            engine.moomoo.after_hours_quotes = AsyncMock(
+                return_value={
+                    "SPWR": Quote(
+                        symbol="SPWR",
+                        price=3.0,
+                        after_hours_price=3.0,
+                        change_pct=8.0,
+                    ),
+                }
+            )
+            await engine._run_group_watch(config)
+        fire.assert_awaited_once()
+        assert fire.await_args.args[0].condition.type is ConditionType.AFTERHOURS_GAIN
+        assert fire.await_args.args[1].change_pct == 20.0
+
+        # 盘后加入的票，盘中不监测。
+        fire.reset_mock()
+        with (
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.is_afterhours", return_value=False),
+            patch("monitor.engine.session_open_window", return_value=False),
+            patch.object(
+                engine,
+                "_moomoo_snapshots",
+                new=AsyncMock(
+                    return_value={
+                        "SPWR": Quote(symbol="SPWR", price=4.0, change_pct=30.0),
+                    }
+                ),
+            ),
+        ):
+            await engine._run_group_watch(config)
+        fire.assert_not_awaited()
+        assert store.group_watch_baseline_price("今日重点", "SPWR", session="盘后") == 2.5
+        assert store.group_watch_baseline_price("今日重点", "SPWR", session="盘中") is None
+
+    asyncio.run(run())
+
+
 def test_near_peak_rule_classifier():
     from monitor.engine import _is_near_peak_rule, _is_peak_fade_rule, _is_peak_rebound_rule
 
     rule = Rule(
         id="regular-near-peak-35",
-        name="盘中涨超35%接近最高的股票",
+        name="盘中涨超35%的股票",
         symbol="*",
         condition=Condition(
             type=ConditionType.REGULAR_GAIN,
@@ -1445,9 +1777,17 @@ def test_session50_singles_use_ths_rule_group_and_live_yaml():
     config = load_rules(root / "config" / "rules.yaml")
     session50 = [rule for rule in config.rules if rule.id.endswith("-session50")]
     assert session50 == []
+    # Review rebuild: live yaml currently has halt50 pool board + rebound only.
     assert {rule.id for rule in config.rules} >= {
         "afterhours-top5",
-        "afterhours-halt-or-5d-boost",
-        "afterhours-halt50-or-5d50-board",
-        "premarket-halt-or-5d-boost",
+        "afterhours-5d100-5",
+        "afterhours-5d50to100-10",
+        "afterhours-today50to100-10",
+        "afterhours-today100-5",
+        "afterhours-10d100-board",
+        "afterhours-50-rebound",
+        "regular-halt50-fade-board",
+        "regular-halt50-rebound",
+        "regular-near-peak-35",
+        "premarket-50-rebound",
     }

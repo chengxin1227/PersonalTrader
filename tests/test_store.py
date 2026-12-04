@@ -25,6 +25,72 @@ def test_cooldown_and_price_state(tmp_path):
     assert store.spike_seen_at("2026-10-02", "premarket", "NIVF") is None
 
 
+def test_group_watch_baselines_first_seen_and_reset(tmp_path):
+    store = Store(tmp_path)
+    group = "今日重点"
+    now = datetime(2026, 12, 5, 15, 0, tzinfo=timezone.utc)
+
+    baselines = store.sync_group_watch_baselines(
+        group, ["spwr", "mira"], {"SPWR": 2.0, "MIRA": 1.0}, session="盘中", when=now
+    )
+    assert baselines == {"SPWR": 2.0, "MIRA": 1.0}
+    assert store.group_watch_baseline_price(group, "SPWR", session="盘中") == 2.0
+    # Same membership is not returned / watched during 盘后.
+    assert store.group_watch_baseline_price(group, "SPWR", session="盘后") is None
+    assert (
+        store.sync_group_watch_baselines(
+            group, ["SPWR", "MIRA"], {"SPWR": 3.0, "MIRA": 1.2}, session="盘后", when=now
+        )
+        == {}
+    )
+
+    # Existing members keep the original baseline even if price moved.
+    baselines = store.sync_group_watch_baselines(
+        group, ["SPWR", "MIRA"], {"SPWR": 3.0, "MIRA": 1.2}, session="盘中", when=now
+    )
+    assert baselines == {"SPWR": 2.0, "MIRA": 1.0}
+
+    # Remove SPWR, then re-add at a new price → baseline resets.
+    store.sync_group_watch_baselines(
+        group, ["MIRA"], {"MIRA": 1.2}, session="盘中", when=now
+    )
+    assert store.group_watch_baseline_price(group, "SPWR") is None
+    baselines = store.sync_group_watch_baselines(
+        group, ["SPWR", "MIRA"], {"SPWR": 2.5, "MIRA": 1.2}, session="盘中", when=now
+    )
+    assert baselines["SPWR"] == 2.5
+    assert baselines["MIRA"] == 1.0
+
+    # New member without a price waits for a later poll.
+    baselines = store.sync_group_watch_baselines(
+        group, ["SPWR", "MIRA", "NEW"], {"SPWR": 2.5, "MIRA": 1.2}, session="盘中", when=now
+    )
+    assert "NEW" not in baselines
+    baselines = store.sync_group_watch_baselines(
+        group,
+        ["SPWR", "MIRA", "NEW"],
+        {"SPWR": 2.5, "MIRA": 1.2, "NEW": 4.0},
+        session="盘中",
+        when=now,
+    )
+    assert baselines["NEW"] == 4.0
+
+    # Remove + re-add during 盘后 → new session tag; only 盘后 watches it.
+    store.sync_group_watch_baselines(group, [], {}, session="盘后", when=now)
+    baselines = store.sync_group_watch_baselines(
+        group, ["SPWR"], {"SPWR": 1.8}, session="盘后", when=now
+    )
+    assert baselines == {"SPWR": 1.8}
+    assert store.group_watch_baseline_price(group, "SPWR", session="盘后") == 1.8
+    assert store.group_watch_baseline_price(group, "SPWR", session="盘中") is None
+    assert (
+        store.sync_group_watch_baselines(
+            group, ["SPWR"], {"SPWR": 2.5}, session="盘中", when=now
+        )
+        == {}
+    )
+
+
 def test_day_gains_keep_every_name_seen_above_the_threshold(tmp_path):
     store = Store(tmp_path)
     assert store.note_day_gains("2026-10-08", 50, ["mi", "OLB"]) == ["MI", "OLB"]

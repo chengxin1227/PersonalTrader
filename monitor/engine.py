@@ -4583,22 +4583,31 @@ class MonitorEngine:
     async def _top_afterhours_by_peak(
         self, rule: Rule, min_volume: float | None
     ) -> list[Quote]:
-        """Top N by after-hours current gain, highest first (peak kept for the line)."""
+        """Top N from the after-hours rank board; peak kept for the board line.
+
+        Uses ``get_us_after_hours_rank`` head only — does not scan / snapshot the
+        whole market (that was blowing the 60 snapshots / 30s OpenD budget).
+        """
         if self.moomoo is None:
             return []
         max_cap = rule.condition.max_market_cap or 100_000_000
         limit = rule.condition.top_n or 5
         volume = int(min_volume) if min_volume is not None else None
-        found_rows = await self.moomoo.scan_afterhours(-1_000_000, max_cap, min_market_cap=rule.condition.min_market_cap)
+        ranked = await self.moomoo.top_afterhours(
+            max_cap,
+            limit,
+            min_volume=volume,
+            min_market_cap=rule.condition.min_market_cap,
+        )
+        if not ranked:
+            return []
         day = now_et().date().isoformat()
         peaks = self.store.afterhours_peaks(day)
-        by_symbol = {
-            quote.symbol.upper(): quote for quote, _cap in found_rows
-        }
-        for symbol in peaks:
-            by_symbol.setdefault(symbol.upper(), Quote(symbol=symbol.upper()))
-        candidates = self._peak_board_candidates(by_symbol, peaks, volume)
-        marks = await self._saved_afterhours_quotes(self.moomoo, sorted(candidates))
+        by_symbol = {quote.symbol.upper(): quote for quote in ranked}
+        # Snapshot only the short top list for session-high / peak line text.
+        marks = await self._saved_afterhours_quotes(
+            self.moomoo, sorted(by_symbol)
+        )
         if marks:
             for symbol, quote in marks.items():
                 by_symbol[symbol.upper()] = quote

@@ -1603,6 +1603,78 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
     asyncio.run(run())
 
 
+def test_afterhours_top_board_uses_rank_not_full_scan(tmp_path):
+    """半点榜 pulls the AH rank head only — never scan_afterhours the whole market."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from monitor.config import Settings
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote, Rule, Condition, ConditionType
+    from monitor.store import Store
+
+    store = Store(tmp_path)
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.settings = Settings(data_dir=tmp_path)
+    engine.moomoo = MagicMock()
+    engine.moomoo.scan_afterhours = AsyncMock(
+        side_effect=AssertionError("must not full-scan after-hours market")
+    )
+    engine.moomoo.top_afterhours = AsyncMock(
+        return_value=[
+            Quote(symbol="AAA", price=2.0, change_pct=40.0, volume=200_000),
+            Quote(symbol="BBB", price=3.0, change_pct=30.0, volume=200_000),
+        ]
+    )
+    engine._saved_afterhours_quotes = AsyncMock(
+        return_value={
+            "AAA": Quote(
+                symbol="AAA",
+                price=2.0,
+                change_pct=40.0,
+                session_high_pct=45.0,
+                volume=200_000,
+            ),
+            "BBB": Quote(
+                symbol="BBB",
+                price=3.0,
+                change_pct=30.0,
+                session_high_pct=33.0,
+                volume=200_000,
+            ),
+        }
+    )
+
+    rule = Rule(
+        id="afterhours-top5",
+        name="今日盘后涨幅最高前5的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.AFTERHOURS_GAIN,
+            value=0,
+            top_n=5,
+            min_market_cap=1_000_000,
+            max_market_cap=1_000_000_000,
+            min_volume=100_000,
+        ),
+    )
+
+    async def run() -> None:
+        leaders = await engine._top_afterhours_by_peak(rule, 100_000)
+        engine.moomoo.top_afterhours.assert_awaited_once()
+        engine.moomoo.scan_afterhours.assert_not_awaited()
+        # Only the short rank list is snapshotted for peak text.
+        assert sorted(engine._saved_afterhours_quotes.await_args.args[1]) == [
+            "AAA",
+            "BBB",
+        ]
+        assert [quote.symbol for quote in leaders] == ["AAA", "BBB"]
+        assert leaders[0].session_high_pct == 45.0
+
+    asyncio.run(run())
+
+
 def test_near_peak_rule_classifier():
     from monitor.engine import _is_near_peak_rule, _is_peak_fade_rule, _is_peak_rebound_rule
 

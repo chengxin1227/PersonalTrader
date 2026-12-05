@@ -291,8 +291,14 @@ def test_afterhours_board_slot_is_each_half_hour():
     assert afterhours_board_slot(datetime(2026, 10, 6, 16, 30, tzinfo=ET)) == datetime(
         2026, 10, 6, 16, 30, tzinfo=ET
     )
-    assert afterhours_board_slot(datetime(2026, 10, 6, 19, 59, tzinfo=ET)) == datetime(
+    assert afterhours_board_slot(datetime(2026, 10, 6, 19, 44, tzinfo=ET)) == datetime(
         2026, 10, 6, 19, 30, tzinfo=ET
+    )
+    assert afterhours_board_slot(datetime(2026, 10, 6, 19, 45, tzinfo=ET)) == datetime(
+        2026, 10, 6, 19, 45, tzinfo=ET
+    )
+    assert afterhours_board_slot(datetime(2026, 10, 6, 19, 59, tzinfo=ET)) == datetime(
+        2026, 10, 6, 19, 45, tzinfo=ET
     )
     assert afterhours_board_slot(datetime(2026, 10, 6, 20, 0, tzinfo=ET)) is None
     assert afterhours_board_slot(datetime(2026, 10, 10, 17, 0, tzinfo=ET)) is None

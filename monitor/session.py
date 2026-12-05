@@ -314,9 +314,10 @@ def _interval_slot(current: datetime, interval_minutes: int) -> datetime:
 
 
 def afterhours_board_slot(moment: datetime | None = None) -> datetime | None:
-    """After-hours board marks: first at 16:15 ET, then each half hour.
+    """After-hours board marks: first at 16:15 ET, then each half hour, plus 19:45.
 
     16:15 ET ≈ 10:15 NZ — the first after-hours top-5 digest (no 16:00 board).
+    Extra 19:45 ET ≈ 13:45 NZ board near the end of after-hours.
     """
     return session_board_slot("afterhours", moment)
 
@@ -329,7 +330,8 @@ def session_board_slot(
     """Board marks for premarket / regular / afterhours.
 
     Default is half-hour. After-hours half-hour boards start at 16:15 ET
-    (≈10:15 NZ), then :30 / :00. Custom intervals floor within the hour.
+    (≈10:15 NZ), then :30 / :00, plus an extra 19:45 ET (≈13:45 NZ) mark.
+    Custom intervals floor within the hour.
     """
     current = now_et(moment)
     interval = max(1, int(interval_minutes))
@@ -350,6 +352,9 @@ def session_board_slot(
                 return None
             if current.hour == 16 and 15 <= current.minute < 30:
                 return current.replace(minute=15, second=0, microsecond=0)
+            # Extra late board at 19:45 ET (≈13:45 NZ), after the 19:30 half-hour.
+            if current.hour == 19 and current.minute >= 45:
+                return current.replace(minute=45, second=0, microsecond=0)
             return _half_hour_slot(current)
         return _interval_slot(current, interval)
     return None

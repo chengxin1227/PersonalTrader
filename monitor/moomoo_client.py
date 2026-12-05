@@ -976,34 +976,43 @@ class MoomooClient:
         min_volume: int | None = None,
         min_market_cap: float | None = None,
     ) -> list[Quote]:
+        """Top N from the US after-hours rank board (not a full-market scan).
+
+        Walks ``get_us_after_hours_rank`` from the top. When volume is filtered,
+        over-fetch a short head of the board (at most one page) so thin names can
+        be skipped — never paginate the whole market.
+        """
         if min_market_cap is None:
             cap_text = f"total cap <= {max_market_cap:.0f}"
         else:
             cap_text = (
                 f"total cap > {min_market_cap:.0f} and <= {max_market_cap:.0f}"
             )
+        # Head of the AH board only. Volume filter may skip some rows, so pull a
+        # small multiple of ``limit``, capped at one rank page.
         if min_volume is None:
+            page_limit = max(limit, 1)
             logger.info(
                 "Moomoo after-hours rank, top %s, %s",
                 limit,
                 cap_text,
             )
-            page_limit = _PAGE_SIZE
         else:
+            page_limit = min(_PAGE_SIZE, max(limit * 20, limit))
             logger.info(
                 "Moomoo after-hours rank, top %s, %s, volume > %s",
                 limit,
                 cap_text,
                 min_volume,
             )
-            page_limit = _PAGE_SIZE * _MAX_PAGES
+        max_pages = max(1, (page_limit + _PAGE_SIZE - 1) // _PAGE_SIZE)
         found = await asyncio.to_thread(
             self._scan_sync,
             -1_000_000,
             "afterhours",
             max_market_cap,
             page_limit,
-            _MAX_PAGES,
+            max_pages,
             min_market_cap,
         )
         return afterhours_leaders([quote for quote, _cap in found], limit, min_volume)

@@ -261,7 +261,7 @@ class GroupWatchConfig(BaseModel):
     # Gain levels fire once per symbol per session day (e.g. 15 then 25 then 35).
     gain_thresholds: list[float] = Field(default_factory=lambda: [15.0, 25.0, 35.0])
     # Drop levels (positive %): fire when baseline loss exceeds each value.
-    drop_thresholds: list[float] = Field(default_factory=lambda: [10.0, 20.0])
+    drop_thresholds: list[float] = Field(default_factory=lambda: [10.0, 15.0])
     notify: str = "Important-reminder"
     # Skip the first N minutes of regular session (09:30 ET), like rule min_session_elapsed.
     min_session_elapsed_minutes: Optional[int] = Field(default=None, ge=0)

@@ -1414,7 +1414,7 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
             enabled=True,
             group_name="今日重点",
             gain_thresholds=[15, 25, 35],
-            drop_thresholds=[10, 20],
+            drop_thresholds=[10, 15],
             notify="Important-reminder",
         )
     )

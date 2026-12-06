@@ -73,7 +73,7 @@ def test_rules_yaml_loads_important_block():
     assert live.group_watch.enabled is True
     assert live.group_watch.group_name == "今日重点"
     assert live.group_watch.gain_thresholds == [15.0, 25.0, 35.0]
-    assert live.group_watch.drop_thresholds == [10.0, 20.0]
+    assert live.group_watch.drop_thresholds == [10.0, 15.0]
     assert live.group_watch.threshold_pct == 15.0
     assert live.group_watch.notify == "Important-reminder"
     live_top5 = next(rule for rule in live.rules if rule.id == "afterhours-top5")

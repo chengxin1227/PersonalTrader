@@ -1413,7 +1413,8 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
         group_watch=GroupWatchConfig(
             enabled=True,
             group_name="今日重点",
-            thresholds=[15, 30, 50],
+            gain_thresholds=[15, 25, 35],
+            drop_thresholds=[10, 20],
             notify="Important-reminder",
         )
     )
@@ -1454,7 +1455,29 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
             await engine._run_group_watch(config)
         fire.assert_not_awaited()
 
+        # -15% from baseline → drop >10% tier fires.
+        with (
+            patch("monitor.engine.is_regular_session", return_value=True),
+            patch("monitor.engine.session_open_window", return_value=False),
+            patch.object(
+                engine,
+                "_moomoo_snapshots",
+                new=AsyncMock(
+                    return_value={
+                        "SPWR": Quote(symbol="SPWR", price=1.7, change_pct=-10.0),
+                    }
+                ),
+            ),
+        ):
+            await engine._run_group_watch(config)
+        fire.assert_awaited_once()
+        assert fire.await_args.args[0].id == "group-watch-baseline-drop-10"
+        assert fire.await_args.args[0].label == "分组基准跌幅>10%"
+        assert abs(fire.await_args.args[1].change_pct - (-15.0)) < 1e-9
+        assert fire.await_args.kwargs["extra"]["group_watch_drop"] is True
+
         # +25% → only the 15% tier fires.
+        fire.reset_mock()
         with (
             patch("monitor.engine.is_regular_session", return_value=True),
             patch("monitor.engine.session_open_window", return_value=False),
@@ -1498,11 +1521,11 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
         fired_ids = [call.args[0].id for call in fire.await_args_list]
         assert fired_ids == [
             "group-watch-baseline-15",
-            "group-watch-baseline-30",
-            "group-watch-baseline-50",
+            "group-watch-baseline-25",
+            "group-watch-baseline-35",
         ]
-        assert fire.await_args_list[1].kwargs["extra"]["group_watch_threshold"] == 30.0
-        assert fire.await_args_list[2].kwargs["extra"]["group_watch_threshold"] == 50.0
+        assert fire.await_args_list[1].kwargs["extra"]["group_watch_threshold"] == 25.0
+        assert fire.await_args_list[2].kwargs["extra"]["group_watch_threshold"] == 35.0
 
         # 盘中加入的票，盘后不监测、也不另建盘后基准。
         fire.reset_mock()

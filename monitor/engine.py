@@ -2224,20 +2224,36 @@ class MonitorEngine:
                 logger.warning("同花顺 watched symbol failed for %s: %s", symbol, exc)
 
     def _group_watch_rule(
-        self, config: RulesConfig, symbol: str, *, threshold: float
+        self,
+        config: RulesConfig,
+        symbol: str,
+        *,
+        threshold: float,
+        drop: bool = False,
     ) -> Rule:
         """Synthetic rule so group-watch hits reuse _fire_alert / 今日自选."""
         watch = config.group_watch
         # Distinct id per threshold so once_per_session keys do not collide.
         tier = f"{threshold:g}".replace(".", "p")
-        return Rule(
-            id=f"group-watch-baseline-{tier}",
-            name=watch.group_name,
-            description=(
+        if drop:
+            rule_id = f"group-watch-baseline-drop-{tier}"
+            description = (
+                f"同花顺「{watch.group_name}」分组内，相对加入后基准价跌幅超过 "
+                f"{threshold:g}% 时提醒（每交易日每档一次）"
+            )
+            label = f"分组基准跌幅>{threshold:g}%"
+        else:
+            rule_id = f"group-watch-baseline-{tier}"
+            description = (
                 f"同花顺「{watch.group_name}」分组内，相对加入后基准价涨幅超过 "
                 f"{threshold:g}% 时提醒（每交易日每档一次）"
-            ),
-            label=f"分组基准涨幅>{threshold:g}%",
+            )
+            label = f"分组基准涨幅>{threshold:g}%"
+        return Rule(
+            id=rule_id,
+            name=watch.group_name,
+            description=description,
+            label=label,
             notify=watch.notify,
             symbol=symbol,
             enabled=True,
@@ -2293,7 +2309,8 @@ class MonitorEngine:
         baselines = self.store.sync_group_watch_baselines(
             group, members, prices, session=session
         )
-        thresholds = list(watch.thresholds)
+        gain_thresholds = list(watch.gain_thresholds)
+        drop_thresholds = list(watch.drop_thresholds)
         for symbol in members:
             quote = (quotes or {}).get(symbol)
             baseline = baselines.get(symbol)
@@ -2303,12 +2320,22 @@ class MonitorEngine:
             if price is None:
                 continue
             gain = (price - baseline) / baseline * 100.0
-            # Fire every crossed tier (15 / 30 / 50…); each has its own once_per_session key.
-            for threshold in thresholds:
-                if gain <= threshold:
-                    continue
+            # Fire every crossed gain/drop tier; each has its own once_per_session key.
+            hits: list[tuple[float, bool]] = [
+                (threshold, False)
+                for threshold in gain_thresholds
+                if gain > threshold
+            ]
+            hits.extend(
+                (threshold, True)
+                for threshold in drop_thresholds
+                if gain < -threshold
+            )
+            for threshold, drop in hits:
                 alert_quote = quote.model_copy(update={"price": price, "change_pct": gain})
-                rule = self._group_watch_rule(config, symbol, threshold=threshold)
+                rule = self._group_watch_rule(
+                    config, symbol, threshold=threshold, drop=drop
+                )
                 # Tag condition session so once_per_session keys split 盘中 vs 盘后.
                 if session == "盘后":
                     rule = rule.model_copy(
@@ -2328,6 +2355,7 @@ class MonitorEngine:
                             "group_watch_baseline": baseline,
                             "group_watch_gain": gain,
                             "group_watch_threshold": threshold,
+                            "group_watch_drop": drop,
                         },
                         cooldown_key=_alert_cooldown_key(rule, symbol),
                     )

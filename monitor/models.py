@@ -250,7 +250,7 @@ class ImportantConfig(BaseModel):
 
 
 class GroupWatchConfig(BaseModel):
-    """Monitor a Tonghuashun group: alert past each baseline-gain threshold.
+    """Monitor a Tonghuashun group: alert past each baseline gain/drop threshold.
 
     Baselines are tagged by first-seen session — 盘中 adds are only watched in
     盘中, 盘后 adds only in 盘后 (no cross-session monitoring).
@@ -258,8 +258,10 @@ class GroupWatchConfig(BaseModel):
 
     enabled: bool = False
     group_name: str = "今日重点"
-    # Each level fires once per symbol per session day (e.g. 15 then 30 then 50).
-    thresholds: list[float] = Field(default_factory=lambda: [15.0, 30.0, 50.0])
+    # Gain levels fire once per symbol per session day (e.g. 15 then 25 then 35).
+    gain_thresholds: list[float] = Field(default_factory=lambda: [15.0, 25.0, 35.0])
+    # Drop levels (positive %): fire when baseline loss exceeds each value.
+    drop_thresholds: list[float] = Field(default_factory=lambda: [10.0, 20.0])
     notify: str = "Important-reminder"
     # Skip the first N minutes of regular session (09:30 ET), like rule min_session_elapsed.
     min_session_elapsed_minutes: Optional[int] = Field(default=None, ge=0)
@@ -272,18 +274,23 @@ class GroupWatchConfig(BaseModel):
             raise ValueError("cannot be empty")
         return cleaned
 
-    @field_validator("thresholds")
+    @field_validator("gain_thresholds")
     @classmethod
-    def normalize_thresholds(cls, values: list[float]) -> list[float]:
+    def normalize_gain_thresholds(cls, values: list[float]) -> list[float]:
         cleaned = sorted({float(value) for value in values if float(value) > 0})
         if not cleaned:
-            raise ValueError("thresholds must include at least one value > 0")
+            raise ValueError("gain_thresholds must include at least one value > 0")
         return cleaned
+
+    @field_validator("drop_thresholds")
+    @classmethod
+    def normalize_drop_thresholds(cls, values: list[float]) -> list[float]:
+        return sorted({float(value) for value in values if float(value) > 0})
 
     @property
     def threshold_pct(self) -> float:
-        """Lowest threshold — kept for older call sites / summaries."""
-        return self.thresholds[0]
+        """Lowest gain threshold — kept for older call sites / summaries."""
+        return self.gain_thresholds[0]
 
 
 class RulesConfig(BaseModel):

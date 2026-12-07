@@ -21,20 +21,24 @@ def test_session_watchlist_groups_are_今日盘x():
         "盘前": "今日盘前分组",
         "盘中": "今日盘中分组",
         "盘后": "今日盘后分组",
+        "夜盘": "今日夜盘分组",
     }
     assert _session_watchlist_group("盘后") == "今日盘后分组"
+    assert _session_watchlist_group("夜盘") == "今日夜盘分组"
     assert set(_SESSION_WATCHLIST_GROUPS) == {
         "今日盘前分组",
         "今日盘中分组",
         "今日盘后分组",
+        "今日夜盘分组",
     }
 
 
 def test_important_watchlist_previous_session_cycle():
     # Still used for shared rule-group session tags.
-    assert previous_watchlist_session("盘前") == "盘后"
+    assert previous_watchlist_session("盘前") == "夜盘"
     assert previous_watchlist_session("盘中") == "盘前"
     assert previous_watchlist_session("盘后") == "盘中"
+    assert previous_watchlist_session("夜盘") == "盘后"
     assert previous_watchlist_session("其他") is None
 
 

@@ -69,6 +69,7 @@ def test_rules_yaml_loads_important_block():
         "regular-halt50-rebound",
         "regular-near-peak-35",
         "premarket-50-rebound",
+        "overnight-50-rebound",
     ]
     assert live.group_watch.enabled is True
     assert live.group_watch.group_name == "今日重点"
@@ -176,6 +177,17 @@ def test_rules_yaml_loads_important_block():
     assert live_pm_rebound.condition.late_session == "premarket"
     assert live_pm_rebound.condition.late_session_hours == 3.25
     assert not _is_high_priority(live.important, live_pm_rebound)
+    live_on_rebound = next(rule for rule in live.rules if rule.id == "overnight-50-rebound")
+    assert live_on_rebound.name == "夜盘涨超50%回升的股票"
+    assert live_on_rebound.notify == "Overnight-50-rebound"
+    assert live_on_rebound.group == "夜盘"
+    assert live_on_rebound.once_per_session is True
+    assert live_on_rebound.condition.type is ConditionType.OVERNIGHT_GAIN
+    assert live_on_rebound.condition.value == 50
+    assert live_on_rebound.condition.min_rebound_from_trough == 10
+    assert live_on_rebound.condition.late_session == "overnight"
+    assert live_on_rebound.condition.late_session_hours == 4
+    assert not _is_high_priority(live.important, live_on_rebound)
 
     config = load_rules(_rules_catalog_path())
     assert sum(1 for rule in config.rules if rule.enabled) == 21

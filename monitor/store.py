@@ -57,6 +57,8 @@ class Store:
         self._afterhours_peaks: dict[str, Any] | None = None
         self._premarket_peaks_path = data_dir / "premarket_peaks.json"
         self._premarket_peaks: dict[str, Any] | None = None
+        self._overnight_peaks_path = data_dir / "overnight_peaks.json"
+        self._overnight_peaks: dict[str, Any] | None = None
         self._new_highs_path = data_dir / "session_new_highs.json"
         self._new_highs: dict[str, Any] | None = None
         self._trend_watch_path = data_dir / "trend_watch.json"
@@ -598,6 +600,65 @@ class Store:
     def _save_premarket_peaks(self, peaks: dict[str, Any]) -> None:
         self._premarket_peaks = peaks
         _atomic_write_json(self._premarket_peaks_path, peaks)
+
+    def note_overnight_peak(self, day: str, symbol: str, change_pct: float) -> float:
+        """Remember the highest overnight change for ``symbol`` on overnight-open ``day``."""
+        peaks = self._load_overnight_peaks()
+        row = peaks.setdefault(day, {})
+        if not isinstance(row, dict):
+            row = {}
+            peaks[day] = row
+        key = symbol.upper()
+        existing = row.get(key)
+        if existing is not None:
+            try:
+                prior = float(existing)
+            except (TypeError, ValueError):
+                prior = float("-inf")
+            if prior >= change_pct:
+                return prior
+        row[key] = change_pct
+        self._prune_overnight_peaks(peaks, day)
+        self._save_overnight_peaks(peaks)
+        return change_pct
+
+    def overnight_peaks(self, day: str) -> dict[str, float]:
+        row = self._load_overnight_peaks().get(day, {})
+        if not isinstance(row, dict):
+            return {}
+        out: dict[str, float] = {}
+        for symbol, value in row.items():
+            if not isinstance(symbol, str):
+                continue
+            try:
+                out[symbol.upper()] = float(value)
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def _prune_overnight_peaks(self, peaks: dict[str, Any], day: str) -> None:
+        cutoff = date.fromisoformat(day) - timedelta(days=21)
+        for stale in [
+            item
+            for item in peaks
+            if _is_iso_date(item) and date.fromisoformat(item) < cutoff
+        ]:
+            peaks.pop(stale, None)
+
+    def _load_overnight_peaks(self) -> dict[str, Any]:
+        if self._overnight_peaks is not None:
+            return self._overnight_peaks
+        if not self._overnight_peaks_path.exists():
+            self._overnight_peaks = {}
+            return self._overnight_peaks
+        with self._overnight_peaks_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self._overnight_peaks = payload if isinstance(payload, dict) else {}
+        return self._overnight_peaks
+
+    def _save_overnight_peaks(self, peaks: dict[str, Any]) -> None:
+        self._overnight_peaks = peaks
+        _atomic_write_json(self._overnight_peaks_path, peaks)
 
     def new_high_watch(
         self, day: str, rule_id: str, symbol: str

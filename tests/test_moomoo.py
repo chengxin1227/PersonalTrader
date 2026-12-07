@@ -15,6 +15,7 @@ from monitor.moomoo_client import (
     unchanged_symbols,
     after_hours_range_pct,
     quote_from_after_hours,
+    quote_from_overnight,
     quote_from_premarket,
     quote_from_filter,
     quote_from_rank,
@@ -126,6 +127,47 @@ def test_premarket_quote_uses_the_premarket_print():
     assert derived.prev_close == pytest.approx(1.0)
     assert derived.daily_open is None
     assert quote_from_premarket({"code": "US.MI", "pre_price": 1.5}) is None
+
+
+def test_overnight_quote_uses_overnight_fields():
+    quote = quote_from_overnight(
+        {
+            "code": "US.ABCD",
+            "name": "Example",
+            "overnight_price": 1.2,
+            "overnight_change_rate": 20.0,
+            "overnight_volume": 55_000,
+            "overnight_high_price": 1.3,
+            "overnight_low_price": 1.0,
+            "overnight_open_price": 1.05,
+            "prev_close_price": 1.0,
+        }
+    )
+    assert quote is not None
+    assert quote.symbol == "ABCD"
+    assert quote.price == 1.2
+    assert quote.change_pct == 20.0
+    assert quote.volume == 55_000
+    assert quote.daily_open == 1.05
+    assert quote.prev_close == 1.0
+    assert quote.session_high_pct == pytest.approx(30.0)
+    assert quote.session_low_pct == pytest.approx(0.0)
+    # Missing overnight open falls back to prior close for entity.
+    fallback = quote_from_overnight(
+        {
+            "code": "US.ABCD",
+            "name": "Example",
+            "overnight_price": 1.5,
+            "overnight_change_rate": 50.0,
+            "prev_close_price": 1.0,
+        }
+    )
+    assert fallback is not None
+    assert fallback.daily_open == 1.0
+    assert quote_from_overnight({"code": "US.ABCD", "overnight_price": 1.2}) is None
+    assert session_mark(
+        {"overnight_price": 1.2, "overnight_volume": 1000}, "overnight"
+    ) == (1.2, 1000)
 
 
 def test_unchanged_symbols_keeps_only_a_frozen_price():

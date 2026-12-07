@@ -11,6 +11,9 @@ PREMARKET_START = time(4, 0)
 PREMARKET_END = time(9, 30)
 AFTERHOURS_START = time(16, 0)
 AFTERHOURS_END = time(20, 0)
+# US overnight: 20:00 ET through 04:00 ET next calendar day.
+OVERNIGHT_START = time(20, 0)
+OVERNIGHT_END = time(4, 0)
 REGULAR_START = time(9, 30)
 REGULAR_END = time(16, 0)
 
@@ -106,6 +109,39 @@ def is_afterhours(moment: datetime | None = None) -> bool:
     return AFTERHOURS_START <= current.time() < AFTERHOURS_END
 
 
+def _overnight_may_open_on(day: date) -> bool:
+    """True if 20:00 ET on ``day`` can start a US overnight session.
+
+    Trading-day evenings always qualify. Sunday evening before a Monday session
+    also qualifies. Full-close holiday eves (e.g. Thanksgiving) do not.
+    """
+    if _is_session_calendar_day(day):
+        return True
+    return day.weekday() == 6 and _is_session_calendar_day(day + timedelta(days=1))
+
+
+def overnight_session_day(moment: datetime | None = None) -> date | None:
+    """ET calendar date of the 20:00 open for the overnight session containing ``moment``.
+
+    Mon 20:00–Tue 04:00 → Monday. Sun 20:00–Mon 04:00 → Sunday.
+    Returns None when not in overnight.
+    """
+    current = now_et(moment)
+    clock = current.time()
+    if clock >= OVERNIGHT_START:
+        day = current.date()
+        return day if _overnight_may_open_on(day) else None
+    if clock < OVERNIGHT_END:
+        day = current.date() - timedelta(days=1)
+        return day if _overnight_may_open_on(day) else None
+    return None
+
+
+def is_overnight(moment: datetime | None = None) -> bool:
+    """True during US overnight (20:00–04:00 ET), including the post-midnight half."""
+    return overnight_session_day(moment) is not None
+
+
 def regular_close_approach(moment: datetime | None = None, minutes: int = 10) -> bool:
     """True during the last `minutes` of the regular session, before 16:00 ET."""
     current = now_et(moment)
@@ -184,11 +220,18 @@ def session_open_window(
     moment: datetime | None = None,
     minutes: int = 15,
 ) -> bool:
-    """True during the first ``minutes`` of 盘前 / 盘中 / 盘后.
+    """True during the first ``minutes`` of 盘前 / 盘中 / 盘后 / 夜盘.
 
-    Premarket from 04:00, regular from 09:30, after-hours from 16:00 ET.
+    Premarket from 04:00, regular from 09:30, after-hours from 16:00,
+    overnight from 20:00 ET.
     """
     current = now_et(moment)
+    if is_overnight(current):
+        open_day = overnight_session_day(current)
+        if open_day is None:
+            return False
+        start = datetime.combine(open_day, OVERNIGHT_START, tzinfo=current.tzinfo)
+        return start <= current < start + timedelta(minutes=minutes)
     if not _is_session_calendar_day(current.date()):
         return False
     if is_premarket(current):
@@ -220,37 +263,47 @@ def session_late_window(
     hours: float | None = None,
     end_hours: float | None = None,
 ) -> bool:
-    """True during the second half of 盘前 / 盘中 / 盘后.
+    """True during the second half of 盘前 / 盘中 / 盘后 / 夜盘.
 
     Default (hours=None): half the full session —
-    premarket 06:45–09:30, regular 12:45–16:00, after-hours 18:00–20:00 (ET).
+    premarket 06:45–09:30, regular 12:45–16:00, after-hours 18:00–20:00,
+    overnight 00:00–04:00 (ET).
     If ``hours`` is set, window starts that many hours before session end.
     If ``end_hours`` is set, window stops that many hours before session end
     (e.g. regular hours=3.75, end_hours=2 → 12:15–14:00 ET / ≈06:15–08:00 NZ).
+    Overnight with hours=4 → 00:00–04:00 ET（≈18:00–22:00 NZ）.
     """
     current = now_et(moment)
-    if current.weekday() >= 5:
-        return False
     key = (session or "").strip()
-    if key in {"premarket", "盘前"}:
-        if not is_premarket(current):
+    if key in {"overnight", "夜盘"}:
+        open_day = overnight_session_day(current)
+        if open_day is None:
+            return False
+        session_start = datetime.combine(open_day, OVERNIGHT_START, tzinfo=current.tzinfo)
+        session_end = datetime.combine(
+            open_day + timedelta(days=1), OVERNIGHT_END, tzinfo=current.tzinfo
+        )
+    elif key in {"premarket", "盘前"}:
+        if current.weekday() >= 5 or not is_premarket(current):
             return False
         start_bound, end = PREMARKET_START, PREMARKET_END
+        session_start = datetime.combine(current.date(), start_bound, tzinfo=current.tzinfo)
+        session_end = datetime.combine(current.date(), end, tzinfo=current.tzinfo)
     elif key in {"regular", "盘中"}:
-        if not is_regular_session(current):
+        if current.weekday() >= 5 or not is_regular_session(current):
             return False
         start_bound, end = REGULAR_START, REGULAR_END
+        session_start = datetime.combine(current.date(), start_bound, tzinfo=current.tzinfo)
+        session_end = datetime.combine(current.date(), end, tzinfo=current.tzinfo)
     elif key in {"afterhours", "盘后"}:
-        if not is_afterhours(current):
+        if current.weekday() >= 5 or not is_afterhours(current):
             return False
         start_bound, end = AFTERHOURS_START, AFTERHOURS_END
+        session_start = datetime.combine(current.date(), start_bound, tzinfo=current.tzinfo)
+        session_end = datetime.combine(current.date(), end, tzinfo=current.tzinfo)
     else:
         return False
-    session_end = datetime.combine(current.date(), end, tzinfo=current.tzinfo)
     if hours is None:
-        session_start = datetime.combine(
-            current.date(), start_bound, tzinfo=current.tzinfo
-        )
         late_start = session_end - (session_end - session_start) / 2
     else:
         late_start = session_end - timedelta(hours=hours)
@@ -403,7 +456,7 @@ def is_regular_session(moment: datetime | None = None) -> bool:
 
 
 def et_session_name(moment: datetime | None = None) -> str | None:
-    """盘前 / 盘中 / 盘后, or ``None`` outside those windows."""
+    """盘前 / 盘中 / 盘后 / 夜盘, or ``None`` outside those windows."""
     current = now_et(moment)
     if is_premarket(current):
         return "盘前"
@@ -411,13 +464,16 @@ def et_session_name(moment: datetime | None = None) -> str | None:
         return "盘中"
     if is_afterhours(current):
         return "盘后"
+    if is_overnight(current):
+        return "夜盘"
     return None
 
 
 def seconds_until_session_end(moment: datetime | None = None) -> int | None:
     """Seconds left in the current ET session, for Pushover ``ttl``.
 
-    Premarket ends 09:30, regular 16:00, after-hours 20:00. ``None`` outside those windows.
+    Premarket ends 09:30, regular 16:00, after-hours 20:00, overnight 04:00 next day.
+    ``None`` outside those windows.
     """
     current = now_et(moment)
     if is_premarket(current):
@@ -426,6 +482,11 @@ def seconds_until_session_end(moment: datetime | None = None) -> int | None:
         end = datetime.combine(current.date(), REGULAR_END, tzinfo=ET)
     elif is_afterhours(current):
         end = datetime.combine(current.date(), AFTERHOURS_END, tzinfo=ET)
+    elif is_overnight(current):
+        open_day = overnight_session_day(current)
+        if open_day is None:
+            return None
+        end = datetime.combine(open_day + timedelta(days=1), OVERNIGHT_END, tzinfo=ET)
     else:
         return None
     seconds = int((end - current).total_seconds())
@@ -433,13 +494,14 @@ def seconds_until_session_end(moment: datetime | None = None) -> int | None:
 
 
 def extended_session_open(moment: datetime | None = None) -> bool:
-    return is_premarket(moment) or is_afterhours(moment)
+    return is_premarket(moment) or is_afterhours(moment) or is_overnight(moment)
 
 
 def seconds_until_extended_open(moment: datetime | None = None) -> float:
-    """Seconds until the next pre-market or after-hours window. Zero when one is open.
+    """Seconds until the next pre-market, after-hours, or overnight window. Zero when open.
 
-    Skips weekends and full-close exchange holidays.
+    Skips weekends and full-close exchange holidays (overnight still opens after
+    a trading day's 20:00 even when the next calendar morning is Saturday).
     """
     current = now_et(moment)
     if extended_session_open(current):
@@ -447,9 +509,13 @@ def seconds_until_extended_open(moment: datetime | None = None) -> float:
     # Look far enough to clear long holiday weekends (e.g. Fri holiday + weekend).
     for day_offset in range(0, 14):
         day = (current + timedelta(days=day_offset)).date()
-        if not _is_session_calendar_day(day):
-            continue
-        for start in (PREMARKET_START, AFTERHOURS_START):
+        starts: list[time] = []
+        if _is_session_calendar_day(day):
+            starts.extend((PREMARKET_START, AFTERHOURS_START, OVERNIGHT_START))
+        elif _overnight_may_open_on(day):
+            # Sunday overnight before Monday.
+            starts.append(OVERNIGHT_START)
+        for start in starts:
             stamp = datetime.combine(day, start, tzinfo=ET)
             if stamp > current:
                 return (stamp - current).total_seconds()

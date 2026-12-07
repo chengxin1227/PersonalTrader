@@ -164,12 +164,18 @@ def test_live_rules_once_per_session_flags():
 
     live = ROOT / "config" / "rules.yaml"
     config = load_rules(live)
-    if not config.rules:
-        backups = sorted((ROOT / "config").glob("rules.yaml.bak-before-comment-*"))
-        assert backups, "need a rules catalog backup while live rules are commented out"
-        config = load_rules(backups[-1])
     by_id = {rule.id: rule for rule in config.rules}
     assert by_id["afterhours-top5"].once_per_session is False
-    assert by_id["afterhours-halt-or-5d-boost"].once_per_session is True
-    assert by_id["premarket-halt-or-5d-boost"].once_per_session is True
-    assert by_id["afterhours-halt50-or-5d50-board"].once_per_session is False
+    assert by_id["afterhours-5d100-5"].once_per_session is True
+    assert by_id["afterhours-50-rebound"].once_per_session is True
+    assert by_id["premarket-50-rebound"].once_per_session is True
+    assert by_id["overnight-50-rebound"].once_per_session is True
+    assert by_id["regular-halt50-fade-board"].once_per_session is False
+
+    backups = sorted((ROOT / "config").glob("rules.yaml.bak-before-comment-*"))
+    if backups:
+        catalog = load_rules(backups[-1])
+        catalog_ids = {rule.id: rule for rule in catalog.rules}
+        assert catalog_ids["afterhours-halt-or-5d-boost"].once_per_session is True
+        assert catalog_ids["premarket-halt-or-5d-boost"].once_per_session is True
+        assert catalog_ids["afterhours-halt50-or-5d50-board"].once_per_session is False

@@ -5,7 +5,9 @@ import pytest
 
 from monitor.models import MarketClock, Quote
 from monitor.session import (
+    et_session_name,
     is_afterhours,
+    is_overnight,
     is_premarket,
     is_regular_session,
     is_trading_day,
@@ -20,6 +22,7 @@ from monitor.session import (
     afterhours_stable_missed,
     format_nz_clock,
     last_hour_phase,
+    overnight_session_day,
     recent_trading_days,
     regular_close_approach,
     premarket_mark,
@@ -275,6 +278,52 @@ def test_session_late_window_is_second_half_of_each_session():
         hours=3.75,
         end_hours=2,
     )
+    # Overnight 20:00–04:00 with hours=4 → 00:00–04:00 ET（≈18:00 NZ）.
+    assert session_late_window(
+        "overnight",
+        datetime(2026, 10, 16, 0, 0, tzinfo=ET),
+        hours=4,
+    )
+    assert session_late_window(
+        "夜盘",
+        datetime(2026, 10, 16, 3, 0, tzinfo=ET),
+        hours=4,
+    )
+    assert not session_late_window(
+        "overnight",
+        datetime(2026, 10, 15, 23, 59, tzinfo=ET),
+        hours=4,
+    )
+    assert not session_late_window(
+        "overnight",
+        datetime(2026, 10, 15, 23, 0, tzinfo=ET),
+        hours=4,
+    )
+
+
+def test_overnight_window_spans_midnight():
+    # Mon 20:00–Tue 04:00 keyed to Monday open day.
+    assert is_overnight(datetime(2026, 10, 12, 20, 0, tzinfo=ET))
+    assert is_overnight(datetime(2026, 10, 13, 0, 0, tzinfo=ET))
+    assert is_overnight(datetime(2026, 10, 13, 3, 59, tzinfo=ET))
+    assert not is_overnight(datetime(2026, 10, 13, 4, 0, tzinfo=ET))
+    assert not is_overnight(datetime(2026, 10, 12, 19, 59, tzinfo=ET))
+    assert overnight_session_day(datetime(2026, 10, 12, 20, 0, tzinfo=ET)) == date(
+        2026, 10, 12
+    )
+    assert overnight_session_day(datetime(2026, 10, 13, 1, 0, tzinfo=ET)) == date(
+        2026, 10, 12
+    )
+    assert et_session_name(datetime(2026, 10, 12, 21, 0, tzinfo=ET)) == "夜盘"
+    assert et_session_name(datetime(2026, 10, 13, 2, 0, tzinfo=ET)) == "夜盘"
+    # Sunday evening before Monday still opens overnight.
+    assert is_overnight(datetime(2026, 10, 11, 20, 0, tzinfo=ET))
+    assert overnight_session_day(datetime(2026, 10, 12, 1, 0, tzinfo=ET)) == date(
+        2026, 10, 11
+    )
+    # Saturday evening stays closed.
+    assert not is_overnight(datetime(2026, 10, 10, 20, 0, tzinfo=ET))
+    assert not is_overnight(datetime(2026, 10, 11, 1, 0, tzinfo=ET))
 
 
 def test_afterhours_board_slot_is_each_half_hour():
@@ -339,13 +388,17 @@ def test_seconds_until_session_end_matches_each_window():
     assert seconds_until_session_end(datetime(2026, 9, 23, 8, 30, tzinfo=ET)) == 3600
     assert seconds_until_session_end(datetime(2026, 9, 23, 15, 0, tzinfo=ET)) == 3600
     assert seconds_until_session_end(datetime(2026, 9, 23, 19, 0, tzinfo=ET)) == 3600
-    assert seconds_until_session_end(datetime(2026, 9, 23, 3, 0, tzinfo=ET)) is None
+    # 03:00 ET is still overnight (ends 04:00).
+    assert seconds_until_session_end(datetime(2026, 9, 23, 3, 0, tzinfo=ET)) == 3600
+    # Weekday sessions abut; weekend is outside.
+    assert seconds_until_session_end(datetime(2026, 9, 26, 12, 0, tzinfo=ET)) is None
     assert seconds_until_session_end(datetime(2026, 9, 23, 12, 0, tzinfo=ET)) == 4 * 3600
 
 
 def test_seconds_until_next_extended_session():
+    # Sunday 17:52 → overnight opens 20:00 same day.
     sunday_evening = datetime(2026, 9, 27, 17, 52, tzinfo=ET)
-    assert seconds_until_extended_open(sunday_evening) == pytest.approx(10 * 3600 + 8 * 60)
+    assert seconds_until_extended_open(sunday_evening) == pytest.approx(2 * 3600 + 8 * 60)
     assert seconds_until_extended_open(datetime(2026, 9, 28, 4, 0, tzinfo=ET)) == 0
     regular = datetime(2026, 9, 28, 10, 0, tzinfo=ET)
     assert seconds_until_extended_open(regular) == pytest.approx(6 * 3600)

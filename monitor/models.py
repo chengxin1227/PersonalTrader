@@ -6,8 +6,13 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-Session = Literal["盘前", "盘中", "盘后"]
-_LATE_SESSIONS: dict[str, Session] = {"premarket": "盘前", "regular": "盘中", "afterhours": "盘后"}
+Session = Literal["盘前", "盘中", "盘后", "夜盘"]
+_LATE_SESSIONS: dict[str, Session] = {
+    "premarket": "盘前",
+    "regular": "盘中",
+    "afterhours": "盘后",
+    "overnight": "夜盘",
+}
 
 
 class ConditionType(str, Enum):
@@ -18,6 +23,7 @@ class ConditionType(str, Enum):
     CROSSES_BELOW = "crosses_below"
     PREMARKET_GAIN = "premarket_gain"
     AFTERHOURS_GAIN = "afterhours_gain"
+    OVERNIGHT_GAIN = "overnight_gain"
     LATE_SESSION_GAIN = "late_session_gain"
     SUDDEN_GAIN = "sudden_gain"
     REGULAR_CLOSE = "regular_close"
@@ -125,6 +131,8 @@ class Rule(BaseModel):
             return "盘前"
         if kind is ConditionType.AFTERHOURS_GAIN:
             return "盘后"
+        if kind is ConditionType.OVERNIGHT_GAIN:
+            return "夜盘"
         if kind in {ConditionType.LATE_SESSION_GAIN, ConditionType.SUDDEN_GAIN}:
             return _LATE_SESSIONS.get(self.condition.late_session)
         if kind in {ConditionType.REGULAR_CLOSE, ConditionType.REGULAR_GAIN}:
@@ -153,6 +161,7 @@ class Rule(BaseModel):
         return self.condition.type in {
             ConditionType.PREMARKET_GAIN,
             ConditionType.AFTERHOURS_GAIN,
+            ConditionType.OVERNIGHT_GAIN,
             ConditionType.LATE_SESSION_GAIN,
             ConditionType.SUDDEN_GAIN,
             ConditionType.REGULAR_CLOSE,

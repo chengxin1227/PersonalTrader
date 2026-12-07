@@ -434,6 +434,12 @@ def test_entity_change_pct_matches_tonghuashun():
         symbol="*",
         condition=Condition(type=ConditionType.PREMARKET_GAIN, value=50),
     )
+    on_rebound = Rule(
+        id="overnight-50-rebound",
+        name="夜盘涨超50%回升的股票",
+        symbol="*",
+        condition=Condition(type=ConditionType.OVERNIGHT_GAIN, value=50),
+    )
     other = Rule(
         id="regular-5d100-board",
         name="other",
@@ -443,6 +449,7 @@ def test_entity_change_pct_matches_tonghuashun():
     assert _sorts_ths_by_entity_change(fade)
     assert _sorts_ths_by_entity_change(rebound)
     assert _sorts_ths_by_entity_change(pm_rebound)
+    assert _sorts_ths_by_entity_change(on_rebound)
     assert not _sorts_ths_by_entity_change(other)
     # Groups keep only 实体涨幅 > 0, ranked high→low.
     members = ["UP", "FLAT", "DOWN"]
@@ -1183,10 +1190,24 @@ def test_peak_rebound_rule_classifier():
             late_session_hours=3.25,
         ),
     )
+    overnight = Rule(
+        id="overnight-50-rebound",
+        name="夜盘涨超50%回升的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.OVERNIGHT_GAIN,
+            value=50,
+            min_rebound_from_trough=10,
+            late_session="overnight",
+            late_session_hours=3.25,
+        ),
+    )
     assert _is_peak_rebound_rule(ah)
     assert _is_peak_rebound_rule(pm)
+    assert _is_peak_rebound_rule(overnight)
     assert not _is_peak_fade_rule(ah)
     assert not _is_peak_fade_rule(pm)
+    assert not _is_peak_fade_rule(overnight)
 
 
 def test_peak_rebound_tracks_trough_before_late_window(tmp_path):
@@ -1384,6 +1405,194 @@ def test_peak_rebound_skips_alert_when_entity_not_positive(tmp_path):
     asyncio.run(run())
 
 
+def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
+    """Overnight trough updates before midnight; matches only in late window on open day."""
+    import asyncio
+    from datetime import date, datetime
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from zoneinfo import ZoneInfo
+
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+    from monitor.store import Store
+
+    ET = ZoneInfo("America/New_York")
+    store = Store(tmp_path)
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.verbose = False
+    engine.moomoo = MagicMock()
+    engine._trend_moomoo = None
+    engine._scan_log = {}
+
+    rule = Rule(
+        id="overnight-50-rebound",
+        name="夜盘涨超50%回升的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.OVERNIGHT_GAIN,
+            value=50,
+            min_rebound_from_trough=10,
+            late_session="overnight",
+            late_session_hours=4,
+            min_volume=10_000,
+        ),
+    )
+    open_day = "2026-10-12"
+    quote_high = Quote(
+        symbol="ON50",
+        price=1.8,
+        change_pct=80.0,
+        volume=50_000,
+        session_high_pct=80.0,
+        daily_open=1.0,
+        prev_close=1.0,
+    )
+    quote_dip = Quote(
+        symbol="ON50",
+        price=1.5,
+        change_pct=50.0,
+        volume=50_000,
+        session_high_pct=80.0,
+        daily_open=1.0,
+        prev_close=1.0,
+    )
+    quote_lift = Quote(
+        symbol="ON50",
+        price=1.7,
+        change_pct=70.0,
+        volume=50_000,
+        session_high_pct=80.0,
+        daily_open=1.0,
+        prev_close=1.0,
+    )
+
+    async def run() -> None:
+        early = datetime(2026, 10, 12, 22, 0, tzinfo=ET)
+        late = datetime(2026, 10, 13, 1, 0, tzinfo=ET)
+
+        with (
+            patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
+            patch("monitor.engine.session_late_window", return_value=False),
+            patch.object(
+                engine.moomoo,
+                "scan_overnight",
+                new=AsyncMock(return_value=[(quote_high, 10_000_000)]),
+            ),
+            patch.object(
+                engine,
+                "_saved_overnight_quotes",
+                new=AsyncMock(return_value={"ON50": quote_high}),
+            ),
+        ):
+            matched = await engine._match_peak_rebound_rule(rule)
+        assert matched == []
+        assert store.overnight_peaks(open_day)["ON50"] == 80.0
+        assert store.peak_trough(open_day, "ON50", session="overnight") == (80.0, 80.0)
+
+        with (
+            patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
+            patch("monitor.engine.session_late_window", return_value=False),
+            patch.object(
+                engine.moomoo,
+                "scan_overnight",
+                new=AsyncMock(return_value=[(quote_dip, 10_000_000)]),
+            ),
+            patch.object(
+                engine,
+                "_saved_overnight_quotes",
+                new=AsyncMock(return_value={"ON50": quote_dip}),
+            ),
+        ):
+            matched = await engine._match_peak_rebound_rule(rule)
+        assert matched == []
+        assert store.peak_trough(open_day, "ON50", session="overnight") == (80.0, 50.0)
+
+        with (
+            patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
+            patch("monitor.engine.session_late_window", return_value=True),
+            patch.object(
+                engine.moomoo,
+                "scan_overnight",
+                new=AsyncMock(return_value=[(quote_lift, 10_000_000)]),
+            ),
+            patch.object(
+                engine,
+                "_saved_overnight_quotes",
+                new=AsyncMock(return_value={"ON50": quote_lift}),
+            ),
+        ):
+            matched = await engine._match_peak_rebound_rule(rule)
+        assert [q.symbol for q in matched] == ["ON50"]
+        assert store.peak_trough(open_day, "ON50", session="overnight") == (80.0, 50.0)
+
+    asyncio.run(run())
+
+
+def test_overnight_peak_rebound_skips_alert_when_entity_not_positive(tmp_path):
+    """Overnight rebound with entity ≤0 must not fire."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from monitor.config import Settings
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+    from monitor.store import Store
+
+    store = Store(tmp_path)
+    settings = Settings(data_dir=tmp_path, rules_path=tmp_path / "rules.yaml")
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.settings = settings
+    engine.verbose = False
+    engine.moomoo = None
+    engine._trend_moomoo = None
+    engine._ths_tasks = set()
+    engine.ths = type("THS", (), {"configured": False})()
+
+    rule = Rule(
+        id="overnight-50-rebound",
+        name="夜盘涨超50%回升的股票",
+        symbol="*",
+        notify="Overnight-50-rebound",
+        once_per_session=True,
+        condition=Condition(
+            type=ConditionType.OVERNIGHT_GAIN,
+            value=50,
+            min_rebound_from_trough=10,
+            late_session="overnight",
+            late_session_hours=4,
+            min_volume=10_000,
+        ),
+    )
+    quote = Quote(
+        symbol="ON50",
+        price=0.9,
+        change_pct=60.0,
+        volume=50_000,
+        daily_open=1.0,
+        prev_close=0.56,
+    )
+    state: dict = {}
+    fire = AsyncMock(return_value=None)
+    engine._fire_alert = fire
+
+    async def run() -> None:
+        engine._entity_changes = AsyncMock(return_value={"ON50": -10.0})
+        fired = await engine._emit_trend_matches(rule, [quote], state)
+        assert fired == []
+        fire.assert_not_awaited()
+
+        engine._entity_changes = AsyncMock(return_value={"ON50": 5.0})
+        fake_alert = object()
+        fire.return_value = fake_alert
+        fired = await engine._emit_trend_matches(rule, [quote], state)
+        assert fired == [fake_alert]
+        fire.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def test_group_watch_alerts_on_baseline_gain(tmp_path):
     """THS group members alert when price rises >threshold from first-seen baseline."""
     import asyncio
@@ -1455,7 +1664,7 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
             await engine._run_group_watch(config)
         fire.assert_not_awaited()
 
-        # -15% from baseline → drop >10% tier fires.
+        # -11% from baseline → only drop >10% tier (not yet >15%).
         with (
             patch("monitor.engine.is_regular_session", return_value=True),
             patch("monitor.engine.session_open_window", return_value=False),
@@ -1464,7 +1673,7 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
                 "_moomoo_snapshots",
                 new=AsyncMock(
                     return_value={
-                        "SPWR": Quote(symbol="SPWR", price=1.7, change_pct=-10.0),
+                        "SPWR": Quote(symbol="SPWR", price=1.78, change_pct=-10.0),
                     }
                 ),
             ),
@@ -1473,7 +1682,7 @@ def test_group_watch_alerts_on_baseline_gain(tmp_path):
         fire.assert_awaited_once()
         assert fire.await_args.args[0].id == "group-watch-baseline-drop-10"
         assert fire.await_args.args[0].label == "分组基准跌幅>10%"
-        assert abs(fire.await_args.args[1].change_pct - (-15.0)) < 1e-9
+        assert abs(fire.await_args.args[1].change_pct - (-11.0)) < 1e-9
         assert fire.await_args.kwargs["extra"]["group_watch_drop"] is True
 
         # +25% → only the 15% tier fires.
@@ -1885,4 +2094,5 @@ def test_session50_singles_use_ths_rule_group_and_live_yaml():
         "regular-halt50-rebound",
         "regular-near-peak-35",
         "premarket-50-rebound",
+        "overnight-50-rebound",
     }

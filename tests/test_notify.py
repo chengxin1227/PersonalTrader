@@ -52,15 +52,18 @@ def test_session_pushover_token_picks_the_session_app():
             "PUSHOVER_TOKEN_PREMARKET": "pre-token",
             "PUSHOVER_TOKEN_REGULAR": "rth-token",
             "PUSHOVER_TOKEN_AFTERHOURS": "ah-token",
+            "PUSHOVER_TOKEN_OVERNIGHT": "on-token",
         },
         default_token="fallback-token",
     )
     assert routes.session_pushover_token("盘前") == "pre-token"
     assert routes.session_pushover_token("盘中") == "rth-token"
     assert routes.session_pushover_token("盘后") == "ah-token"
+    assert routes.session_pushover_token("夜盘") == "on-token"
     assert routes.session_pushover_token(None) == "fallback-token"
     assert routes.session_pushover_token("未知") == "fallback-token"
     assert routes.has_session_pushover("盘前")
+    assert routes.has_session_pushover("夜盘")
 
 
 def test_slack_posts_to_the_rule_webhook():

@@ -33,6 +33,30 @@ def test_rules_can_sit_under_their_session():
         }
     )
     assert [(rule.id, rule.group) for rule in config.rules] == [("x", "盘后")]
+    overnight = RulesConfig.model_validate(
+        {
+            "rules": {
+                "overnight": [
+                    {
+                        "id": "overnight-50-rebound",
+                        "name": "夜盘涨超50%回升的股票",
+                        "symbol": "*",
+                        "condition": {
+                            "type": "overnight_gain",
+                            "value": 50,
+                            "min_rebound_from_trough": 10,
+                            "late_session": "overnight",
+                            "late_session_hours": 3.25,
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    assert [(rule.id, rule.group) for rule in overnight.rules] == [
+        ("overnight-50-rebound", "夜盘")
+    ]
+    assert overnight.rules[0].condition_session == "夜盘"
     with pytest.raises(ValidationError):
         RulesConfig.model_validate(
             {

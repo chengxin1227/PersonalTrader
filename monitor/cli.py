@@ -37,7 +37,12 @@ def _print_routes(settings: Settings, rules: list) -> None:
         return
     routes = NotifyRoutes.load(settings)
     print("  pushover  session apps")
-    for session, label in (("盘前", "今日盘前自选"), ("盘中", "今日盘中自选"), ("盘后", "今日盘后自选")):
+    for session, label in (
+        ("盘前", "今日盘前自选"),
+        ("盘中", "今日盘中自选"),
+        ("盘后", "今日盘后自选"),
+        ("夜盘", "今日夜盘自选"),
+    ):
         ok = "yes" if routes.has_session_pushover(session) else "NO"
         print(f"    - {session} ({label}): {ok}")
     if settings.slack_enabled:

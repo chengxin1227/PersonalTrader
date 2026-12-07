@@ -9,11 +9,12 @@ from monitor.config import ROOT, Settings
 
 _SUFFIX = re.compile(r"[^A-Za-z0-9]+")
 
-# Pushover From = application name. One app per ET session (今日盘前/盘中/盘后自选).
+# Pushover From = application name. One app per ET session (今日盘前/盘中/盘后/夜盘自选).
 SESSION_PUSHOVER_ENV = {
     "盘前": "PUSHOVER_TOKEN_PREMARKET",
     "盘中": "PUSHOVER_TOKEN_REGULAR",
     "盘后": "PUSHOVER_TOKEN_AFTERHOURS",
+    "夜盘": "PUSHOVER_TOKEN_OVERNIGHT",
 }
 
 

@@ -34,13 +34,15 @@ _SESSION_WATCHLIST_GROUP = {
     "盘前": "今日盘前分组",
     "盘中": "今日盘中分组",
     "盘后": "今日盘后分组",
+    "夜盘": "今日夜盘分组",
 }
 _SESSION_WATCHLIST_GROUPS = tuple(_SESSION_WATCHLIST_GROUP.values())
 # Shared rule groups: when the next session starts, drop names tagged for the previous one.
 _PREVIOUS_WATCHLIST_SESSION = {
-    "盘前": "盘后",
+    "盘前": "夜盘",
     "盘中": "盘前",
     "盘后": "盘中",
+    "夜盘": "盘后",
 }
 _DEFAULT_IMPORTANT_GROUP = "今日自选"
 _DEFAULT_LATE_GROUP = "我的自选"

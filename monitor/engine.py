@@ -83,11 +83,13 @@ from monitor.session import (
     extended_session_open,
     format_nz_clock,
     is_afterhours,
+    is_overnight,
     is_premarket,
     is_regular_session,
     is_trading_day,
     last_hour_phase,
     now_et,
+    overnight_session_day,
     premarket_mark,
     recent_trading_days,
     regular_close_approach,
@@ -154,6 +156,7 @@ def _is_peak_rebound_rule(rule: Rule) -> bool:
         in {
             ConditionType.AFTERHOURS_GAIN,
             ConditionType.PREMARKET_GAIN,
+            ConditionType.OVERNIGHT_GAIN,
             ConditionType.REGULAR_GAIN,
         }
     )
@@ -201,7 +204,15 @@ def _alert_cooldown_key(rule: Rule, symbol: str, *, pool: bool = False) -> str:
         return f"{notify}:pool:{symbol}"
     if rule.once_per_session:
         session = rule.condition_session or rule.group or ""
-        day = now_et().date().isoformat()
+        if rule.condition.type is ConditionType.OVERNIGHT_GAIN:
+            open_day = overnight_session_day()
+            day = (
+                open_day.isoformat()
+                if open_day is not None
+                else now_et().date().isoformat()
+            )
+        else:
+            day = now_et().date().isoformat()
         return f"{rule.id}:{session}:{day}:{symbol}"
     return f"{notify}:{symbol}"
 
@@ -211,6 +222,8 @@ def _active_session_condition_type() -> ConditionType | None:
         return ConditionType.AFTERHOURS_GAIN
     if is_premarket():
         return ConditionType.PREMARKET_GAIN
+    if is_overnight():
+        return ConditionType.OVERNIGHT_GAIN
     if is_regular_session():
         return ConditionType.REGULAR_GAIN
     return None
@@ -418,6 +431,7 @@ def _sorts_ths_by_entity_change(rule: Rule) -> bool:
         "regular-halt50-rebound",
         "afterhours-50-rebound",
         "premarket-50-rebound",
+        "overnight-50-rebound",
     }
 
 
@@ -975,7 +989,7 @@ class MonitorEngine:
             try:
                 config = self.load_config(force=True)
                 interval = config.poll_interval_seconds
-                if not is_trading_day(self.market):
+                if not is_trading_day(self.market) and not is_overnight():
                     if not idle_logged:
                         wait = seconds_until_extended_open()
                         nxt = now_et() + timedelta(seconds=wait)
@@ -992,7 +1006,7 @@ class MonitorEngine:
                         wait = seconds_until_extended_open()
                         nxt = now_et() + timedelta(seconds=wait)
                         logger.info(
-                            "Outside pre-market and after-hours. Next session %s ET",
+                            "Outside pre-market, after-hours, and overnight. Next session %s ET",
                             nxt.strftime("%a %H:%M"),
                         )
                         idle_logged = True
@@ -1834,6 +1848,15 @@ class MonitorEngine:
         await self._drain_client_problem(client)
         return marks
 
+    async def _saved_overnight_quotes(
+        self, client: MoomooClient, symbols: list[str]
+    ) -> dict[str, Quote] | None:
+        if not symbols:
+            return {}
+        marks = await client.overnight_quotes(symbols)
+        await self._drain_client_problem(client)
+        return marks
+
     async def _match_saved_day(self, rule: Rule) -> list[Quote]:
         client = self._trend_moomoo or self.moomoo
         floors = _day_gain_floors(rule)
@@ -2615,10 +2638,12 @@ class MonitorEngine:
         self._running = False
 
     def _rule_session_open(self, rule: Rule) -> bool:
-        if not is_trading_day(self.market):
-            return False
         kind = rule.condition.type
-        if kind is ConditionType.AFTERHOURS_GAIN:
+        if kind is ConditionType.OVERNIGHT_GAIN:
+            open_ok = is_overnight()
+        elif not is_trading_day(self.market):
+            return False
+        elif kind is ConditionType.AFTERHOURS_GAIN:
             open_ok = is_afterhours()
         elif kind is ConditionType.PREMARKET_GAIN:
             open_ok = is_premarket()
@@ -2630,6 +2655,8 @@ class MonitorEngine:
                 open_ok = is_afterhours()
             elif late == "premarket":
                 open_ok = is_premarket()
+            elif late == "overnight":
+                open_ok = is_overnight()
             else:
                 open_ok = is_regular_session()
         elif kind is ConditionType.LATE_SESSION_GAIN:
@@ -2638,6 +2665,8 @@ class MonitorEngine:
                 open_ok = is_afterhours()
             elif late == "premarket":
                 open_ok = is_premarket()
+            elif late == "overnight":
+                open_ok = is_overnight()
             else:
                 open_ok = is_regular_session()
         else:
@@ -3004,6 +3033,10 @@ class MonitorEngine:
             late = rule.condition.late_session or "premarket"
             label = "Pre-market peak rebound"
             trough_session = "premarket"
+        elif kind is ConditionType.OVERNIGHT_GAIN:
+            late = rule.condition.late_session or "overnight"
+            label = "Overnight peak rebound"
+            trough_session = "overnight"
         elif kind is ConditionType.REGULAR_GAIN:
             late = rule.condition.late_session or "regular"
             label = "Regular peak rebound"
@@ -3011,7 +3044,13 @@ class MonitorEngine:
         else:
             return []
         in_late = session_late_window(late, hours=rule.condition.late_session_hours)
-        day = now_et().date().isoformat()
+        if kind is ConditionType.OVERNIGHT_GAIN:
+            open_day = overnight_session_day()
+            if open_day is None:
+                return []
+            day = open_day.isoformat()
+        else:
+            day = now_et().date().isoformat()
         if kind is ConditionType.REGULAR_GAIN:
             symbols = self._halt_or_day_pool_symbols(rule)
             if not symbols:
@@ -3032,6 +3071,16 @@ class MonitorEngine:
                 note_peak = self.store.note_afterhours_peak
                 peaks = self.store.afterhours_peaks
                 load_marks = self._saved_afterhours_quotes
+            elif kind is ConditionType.OVERNIGHT_GAIN:
+                found_rows = await client.scan_overnight(
+                    peak_floor,
+                    rule.condition.max_market_cap,
+                    min_market_cap=rule.condition.min_market_cap,
+                )
+                found = [quote for quote, _cap in found_rows]
+                note_peak = self.store.note_overnight_peak
+                peaks = self.store.overnight_peaks
+                load_marks = self._saved_overnight_quotes
             else:
                 found_rows = await client.scan_premarket(
                     peak_floor,
@@ -5310,6 +5359,8 @@ class MonitorEngine:
             return "盘中"
         if is_afterhours():
             return "盘后"
+        if is_overnight():
+            return "夜盘"
         return None
 
     async def _maybe_sync_tonghuashun_groups(self, config: RulesConfig) -> None:
@@ -5680,6 +5731,16 @@ class MonitorEngine:
             return {
                 symbol: entity_change_pct(
                     quote.premarket_price or quote.price,
+                    quote.daily_open or quote.prev_close,
+                )
+                for symbol, quote in (found or {}).items()
+            }
+        if rule is not None and rule.condition.type is ConditionType.OVERNIGHT_GAIN:
+            found = await client.overnight_quotes(symbols)
+            # 实体涨幅 = (现价 − 夜盘开盘) / 开盘; fall back to prior close.
+            return {
+                symbol: entity_change_pct(
+                    quote.price,
                     quote.daily_open or quote.prev_close,
                 )
                 for symbol, quote in (found or {}).items()

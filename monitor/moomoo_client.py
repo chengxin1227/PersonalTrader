@@ -252,18 +252,62 @@ def regular_touch_change_pct(
 
 
 def session_mark(row: dict[str, Any], session: str) -> tuple[float, int] | None:
-    """Premarket or after-hours price and share volume from a snapshot row."""
+    """Premarket / after-hours / overnight price and share volume from a snapshot row."""
     if session == "premarket":
         price = _float(row.get("pre_price"))
         volume = _float(row.get("pre_volume"))
     elif session == "afterhours":
         price = _float(row.get("after_price"))
         volume = _float(row.get("after_volume"))
+    elif session == "overnight":
+        price = _float(row.get("overnight_price"))
+        volume = _float(row.get("overnight_volume"))
     else:
         return None
     if price is None or price <= 0:
         return None
     return price, int(volume or 0)
+
+
+def quote_from_overnight(row: dict[str, Any]) -> Quote | None:
+    """Build a Quote from snapshot overnight_* fields (US 夜盘)."""
+    symbol = bare_symbol(str(row.get("code") or ""))
+    if not symbol:
+        return None
+    name = str(row.get("name") or "").strip()
+    if is_test_name(name):
+        return None
+    price = _float(row.get("overnight_price"))
+    change = _float(row.get("overnight_change_rate"))
+    if price is None or price <= 0 or change is None:
+        return None
+    volume = _float(row.get("overnight_volume"))
+    overnight_high = _float(row.get("overnight_high_price"))
+    prev_close = _float(row.get("prev_close_price"))
+    if prev_close is None and change != -100:
+        prev_close = price / (1.0 + change / 100.0)
+    # Overnight open is not always published; fall back to prior close for entity.
+    overnight_open = _float(row.get("overnight_open_price")) or prev_close
+    band = after_hours_range_pct(
+        price,
+        change,
+        overnight_high,
+        _float(row.get("overnight_low_price")),
+    )
+    low_pct = high_pct = None
+    if band is not None:
+        low_pct, high_pct = band
+    return Quote(
+        symbol=symbol,
+        company=name or None,
+        price=price,
+        change_pct=change,
+        daily_open=overnight_open if overnight_open and overnight_open > 0 else None,
+        prev_close=prev_close if prev_close and prev_close > 0 else None,
+        volume=int(volume) if volume is not None else None,
+        session_low_pct=low_pct,
+        session_high_pct=high_pct,
+    )
 
 
 def quote_from_after_hours(row: dict[str, Any]) -> Quote | None:
@@ -773,6 +817,12 @@ class MoomooClient:
             price_key = "after_hours_price"
             volume_key = "after_hours_volume"
             failure = "Moomoo after-hours rank failed"
+        elif session == "overnight":
+            rank_method = "get_us_overnight_rank"
+            change_key = "overnight_change_ratio"
+            price_key = "overnight_price"
+            volume_key = "overnight_volume"
+            failure = "Moomoo overnight rank failed"
         else:
             rank_method = "get_us_pre_market_rank"
             change_key = "pre_market_change_ratio"
@@ -911,6 +961,67 @@ class MoomooClient:
 
     async def after_hours_quotes(self, symbols: list[str]) -> dict[str, Quote] | None:
         return await asyncio.to_thread(self._after_hours_quotes_sync, symbols)
+
+    async def scan_overnight(
+        self,
+        min_change_pct: float,
+        max_market_cap: float | None = None,
+        max_pages: int = _MAX_PAGES,
+        min_market_cap: float | None = None,
+    ) -> list[tuple[Quote, float | None]]:
+        if max_market_cap is None and min_market_cap is None:
+            logger.info("Moomoo overnight rank, gain >= %.1f%%", min_change_pct)
+        elif min_market_cap is None:
+            logger.info(
+                "Moomoo overnight rank, gain >= %.1f%%, total cap <= %.0f",
+                min_change_pct,
+                max_market_cap,
+            )
+        else:
+            logger.info(
+                "Moomoo overnight rank, gain >= %.1f%%, total cap > %.0f and <= %.0f",
+                min_change_pct,
+                min_market_cap,
+                max_market_cap or 0,
+            )
+        found = await asyncio.to_thread(
+            self._scan_sync,
+            min_change_pct,
+            "overnight",
+            max_market_cap,
+            None,
+            max_pages,
+            min_market_cap,
+        )
+        logger.info("Moomoo overnight names above threshold: %s", len(found))
+        return found
+
+    def _overnight_quotes_sync(self, symbols: list[str]) -> dict[str, Quote] | None:
+        codes = self._listed_codes(symbols)
+        if not codes:
+            return {}
+        quotes: dict[str, Quote] = {}
+        with self._lock:
+            context = self._context()
+            for start in range(0, len(codes), _PAGE_SIZE):
+                chunk = codes[start : start + _PAGE_SIZE]
+                pending = self._pending_problem
+                rows = self._snapshot_rows(context, chunk)
+                if (
+                    not rows
+                    and self._pending_problem
+                    and self._pending_problem != pending
+                    and _is_opend_limit(self._pending_problem)
+                ):
+                    return None
+                for row in rows:
+                    quote = quote_from_overnight(row)
+                    if quote is not None and quote.symbol:
+                        quotes[quote.symbol] = quote
+        return quotes
+
+    async def overnight_quotes(self, symbols: list[str]) -> dict[str, Quote] | None:
+        return await asyncio.to_thread(self._overnight_quotes_sync, symbols)
 
     def _premarket_quotes_sync(self, symbols: list[str]) -> dict[str, Quote] | None:
         codes = self._listed_codes(symbols)

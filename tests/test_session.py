@@ -278,26 +278,26 @@ def test_session_late_window_is_second_half_of_each_session():
         hours=3.75,
         end_hours=2,
     )
-    # Overnight 20:00–04:00 with hours=4 → 00:00–04:00 ET（≈18:00 NZ）.
+    # Overnight 20:00–04:00 with hours=4.5 → 23:30–04:00 ET（≈17:30 NZ）.
     assert session_late_window(
         "overnight",
-        datetime(2026, 10, 16, 0, 0, tzinfo=ET),
-        hours=4,
+        datetime(2026, 10, 15, 23, 30, tzinfo=ET),
+        hours=4.5,
     )
     assert session_late_window(
         "夜盘",
         datetime(2026, 10, 16, 3, 0, tzinfo=ET),
-        hours=4,
+        hours=4.5,
     )
     assert not session_late_window(
         "overnight",
-        datetime(2026, 10, 15, 23, 59, tzinfo=ET),
-        hours=4,
+        datetime(2026, 10, 15, 23, 29, tzinfo=ET),
+        hours=4.5,
     )
     assert not session_late_window(
         "overnight",
-        datetime(2026, 10, 15, 23, 0, tzinfo=ET),
-        hours=4,
+        datetime(2026, 10, 15, 22, 0, tzinfo=ET),
+        hours=4.5,
     )
 
 

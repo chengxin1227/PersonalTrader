@@ -269,6 +269,40 @@ def session_mark(row: dict[str, Any], session: str) -> tuple[float, int] | None:
     return price, int(volume or 0)
 
 
+def overnight_session_open(
+    price: float | None,
+    change_pct: float | None,
+    *,
+    explicit_open: float | None = None,
+    regular_close: float | None = None,
+    prev_close: float | None = None,
+) -> float | None:
+    """Base for overnight 实体涨幅.
+
+    Moomoo omits ``overnight_open_price``. Live snapshots show
+    ``overnight_change_rate`` / ``overnight_change_val`` are versus
+    ``last_price`` (regular-session close), not the often-stale
+    ``prev_close_price``. Prefer last_price, then recover from rate, then
+    prev_close.
+    """
+    if explicit_open is not None and explicit_open > 0:
+        return float(explicit_open)
+    if regular_close is not None and regular_close > 0:
+        return float(regular_close)
+    if (
+        price is not None
+        and price > 0
+        and change_pct is not None
+        and change_pct != -100
+    ):
+        recovered = price / (1.0 + change_pct / 100.0)
+        if recovered > 0:
+            return recovered
+    if prev_close is not None and prev_close > 0:
+        return float(prev_close)
+    return None
+
+
 def quote_from_overnight(row: dict[str, Any]) -> Quote | None:
     """Build a Quote from snapshot overnight_* fields (US 夜盘)."""
     symbol = bare_symbol(str(row.get("code") or ""))
@@ -283,11 +317,15 @@ def quote_from_overnight(row: dict[str, Any]) -> Quote | None:
         return None
     volume = _float(row.get("overnight_volume"))
     overnight_high = _float(row.get("overnight_high_price"))
+    regular_close = _float(row.get("last_price"))
     prev_close = _float(row.get("prev_close_price"))
-    if prev_close is None and change != -100:
-        prev_close = price / (1.0 + change / 100.0)
-    # Overnight open is not always published; fall back to prior close for entity.
-    overnight_open = _float(row.get("overnight_open_price")) or prev_close
+    overnight_open = overnight_session_open(
+        price,
+        change,
+        explicit_open=_float(row.get("overnight_open_price")),
+        regular_close=regular_close,
+        prev_close=prev_close,
+    )
     band = after_hours_range_pct(
         price,
         change,
@@ -302,7 +340,8 @@ def quote_from_overnight(row: dict[str, Any]) -> Quote | None:
         company=name or None,
         price=price,
         change_pct=change,
-        daily_open=overnight_open if overnight_open and overnight_open > 0 else None,
+        daily_open=overnight_open,
+        regular_price=regular_close if regular_close and regular_close > 0 else None,
         prev_close=prev_close if prev_close and prev_close > 0 else None,
         volume=int(volume) if volume is not None else None,
         session_low_pct=low_pct,

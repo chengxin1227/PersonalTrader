@@ -271,7 +271,7 @@ def session_late_window(
     If ``hours`` is set, window starts that many hours before session end.
     If ``end_hours`` is set, window stops that many hours before session end
     (e.g. regular hours=3.75, end_hours=2 → 12:15–14:00 ET / ≈06:15–08:00 NZ).
-    Overnight with hours=4 → 00:00–04:00 ET（≈18:00–22:00 NZ）.
+    Overnight with hours=4.5 → 23:30–04:00 ET（≈17:30–22:00 NZ）.
     """
     current = now_et(moment)
     key = (session or "").strip()

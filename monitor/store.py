@@ -387,12 +387,14 @@ class Store:
         change_pct: float,
         *,
         session: str = "regular",
+        when: datetime | None = None,
     ) -> tuple[float, float]:
         """Track session peak and the lowest gain seen after that peak.
 
-        New highs reset the trough to the new peak. Returns ``(peak, trough)``.
-        ``session`` keeps 盘前/盘中/盘后 troughs from overwriting each other
-        (regular keeps the bare symbol key for existing data).
+        New highs reset the trough to the new peak and refresh ``peak_at``.
+        Returns ``(peak, trough)``. ``session`` keeps 盘前/盘中/盘后/夜盘
+        troughs from overwriting each other (regular keeps the bare symbol
+        key for existing data).
         """
         rows = self._load_peak_troughs()
         day_row = rows.setdefault(day, {})
@@ -405,9 +407,11 @@ class Store:
             if session_key == "regular"
             else f"{session_key}:{symbol.upper()}"
         )
+        stamp = (when or _now()).astimezone(timezone.utc).isoformat()
         existing = day_row.get(key)
         peak = change_pct
         trough = change_pct
+        peak_at = stamp
         if isinstance(existing, dict):
             try:
                 peak = float(existing.get("peak"))
@@ -417,12 +421,15 @@ class Store:
                 trough = float(existing.get("trough"))
             except (TypeError, ValueError):
                 trough = peak
+            prior_at = existing.get("peak_at")
             if change_pct > peak:
                 peak = change_pct
                 trough = change_pct
+                peak_at = stamp
             else:
                 trough = min(trough, change_pct)
-        day_row[key] = {"peak": peak, "trough": trough}
+                peak_at = str(prior_at) if prior_at else stamp
+        day_row[key] = {"peak": peak, "trough": trough, "peak_at": peak_at}
         self._prune_peak_troughs(rows, day)
         self._save_peak_troughs(rows)
         return peak, trough
@@ -446,6 +453,33 @@ class Store:
             return float(existing["peak"]), float(existing["trough"])
         except (KeyError, TypeError, ValueError):
             return None
+
+    def peak_at(
+        self, day: str, symbol: str, *, session: str = "regular"
+    ) -> datetime | None:
+        """UTC time when the current session peak was last set."""
+        row = self._load_peak_troughs().get(day, {})
+        if not isinstance(row, dict):
+            return None
+        session_key = (session or "regular").strip() or "regular"
+        key = (
+            symbol.upper()
+            if session_key == "regular"
+            else f"{session_key}:{symbol.upper()}"
+        )
+        existing = row.get(key)
+        if not isinstance(existing, dict):
+            return None
+        raw = existing.get("peak_at")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
 
     def _prune_peak_troughs(self, rows: dict[str, Any], day: str) -> None:
         cutoff = date.fromisoformat(day) - timedelta(days=21)

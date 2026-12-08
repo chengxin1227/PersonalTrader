@@ -311,6 +311,9 @@ def test_pushover_omits_ttl_by_default():
 
 def test_opend_disconnect_notifies_once_after_the_connection_stays_down():
     assert opend_is_down(RuntimeError("Moomoo after-hours rank failed: Network interruption."))
+    assert opend_is_down(RuntimeError("KeepAliveFail"))
+    assert opend_is_down(RuntimeError("init connect fail: Abnormal event timeout"))
+    assert opend_is_down(RuntimeError("Skip US.AEHL: Disconnect"))
     assert not opend_is_down(RuntimeError("Slack webhook failed"))
 
     class _Pushover:

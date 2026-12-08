@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from collections.abc import Iterable
 from typing import Any, Optional
@@ -148,9 +149,14 @@ def _is_peak_fade_board(rule: Rule) -> bool:
 
 
 def _is_peak_rebound_rule(rule: Rule) -> bool:
-    """Singles: current gain rebound from post-peak trough by N pp."""
+    """Singles: trough rebound, or peak-hold (N min after peak still above floor)."""
+    has_trough = rule.condition.min_rebound_from_trough is not None
+    has_hold = (
+        rule.condition.peak_hold_minutes is not None
+        and rule.condition.peak_hold_min_change is not None
+    )
     return (
-        rule.condition.min_rebound_from_trough is not None
+        (has_trough or has_hold)
         and not _is_leaderboard_rule(rule)
         and rule.condition.type
         in {
@@ -597,12 +603,42 @@ def _is_high_priority(
     return True
 
 
+# Exit so LaunchAgent KeepAlive restarts when a loop is wedged (e.g. OpenD hang).
+HEARTBEAT_STALE_SECONDS = 300.0
+WATCHDOG_POLL_SECONDS = 30.0
+
+
+def _heartbeat_stale(
+    now: datetime,
+    last: datetime | None,
+    *,
+    limit_seconds: float = HEARTBEAT_STALE_SECONDS,
+) -> bool:
+    """True when a prior heartbeat exists and is older than ``limit_seconds``."""
+    if last is None:
+        return False
+    return (now - last).total_seconds() > limit_seconds
+
+
 def opend_is_down(exc: BaseException) -> bool:
     text = str(exc).lower()
     if "network interruption" in text:
         return True
-    return "moomoo" in text and any(
-        part in text for part in ("disconnect", "interruption", "connect", "timeout", "timed out")
+    markers = (
+        "disconnect",
+        "interruption",
+        "connect",
+        "timeout",
+        "timed out",
+        "keepalivefail",
+        "abnormal event timeout",
+    )
+    if "moomoo" in text and any(part in text for part in markers):
+        return True
+    # Bare OpenD / SDK strings (no "moomoo" prefix).
+    return any(
+        part in text
+        for part in ("keepalivefail", "abnormal event timeout", "disconnect")
     )
 
 
@@ -671,6 +707,7 @@ class MonitorEngine:
         self._day_spike_loop_running = False
         self._opend_down_notified = False
         self._opend_ok_at: Optional[datetime] = None
+        self._heartbeat_at: Optional[datetime] = None
         # Re-remind every 30m while the same problem keeps firing (e.g. 同花顺 timeout).
         self._problems = ProblemLatch(quiet_seconds=120, remind_seconds=1800)
         self._board_retry_at: Optional[datetime] = None
@@ -952,6 +989,7 @@ class MonitorEngine:
 
     async def _run_rest_loop(self) -> None:
         self._running = True
+        self._touch_heartbeat()
         self._trend_loop_running = self._trend_moomoo is not None
         self._spike_loop_running = self._trend_moomoo is not None
         self._regular_loop_running = self._trend_moomoo is not None
@@ -964,6 +1002,7 @@ class MonitorEngine:
         day_spike_task = (
             asyncio.create_task(self._day_spike_scan_loop()) if self._day_spike_loop_running else None
         )
+        watchdog_task = asyncio.create_task(self._watchdog_loop())
         logger.info("Monitor loop started (REST poll)")
         idle_logged = False
         try:
@@ -975,7 +1014,13 @@ class MonitorEngine:
             self._day_spike_loop_running = False
             tasks = [
                 task
-                for task in (trend_task, spike_task, regular_task, day_spike_task)
+                for task in (
+                    trend_task,
+                    spike_task,
+                    regular_task,
+                    day_spike_task,
+                    watchdog_task,
+                )
                 if task is not None
             ]
             for task in tasks:
@@ -985,6 +1030,7 @@ class MonitorEngine:
 
     async def _rest_poll_loop(self, idle_logged: bool) -> None:
         while self._running:
+            self._touch_heartbeat()
             interval = 15
             try:
                 config = self.load_config(force=True)
@@ -1033,6 +1079,7 @@ class MonitorEngine:
     async def _trend_scan_loop(self) -> None:
         logger.info("Trend rules scan on a separate OpenD connection")
         while self._running:
+            self._touch_heartbeat()
             interval = 1
             try:
                 config = self.load_config()
@@ -1071,6 +1118,7 @@ class MonitorEngine:
     async def _spike_scan_loop(self) -> None:
         logger.info("Pullback rules scan on a separate OpenD connection")
         while self._running:
+            self._touch_heartbeat()
             interval = 1
             try:
                 config = self.load_config()
@@ -1126,6 +1174,7 @@ class MonitorEngine:
     async def _day_spike_scan_loop(self) -> None:
         logger.info("Recent day-gain rules scan on a separate OpenD connection")
         while self._running:
+            self._touch_heartbeat()
             interval = 1
             try:
                 config = self.load_config()
@@ -1175,6 +1224,7 @@ class MonitorEngine:
     async def _regular_scan_loop(self) -> None:
         logger.info("Regular-session watch on a separate OpenD connection")
         while self._running:
+            self._touch_heartbeat()
             try:
                 config = self.load_config()
                 if not is_trading_day(self.market):
@@ -2001,6 +2051,24 @@ class MonitorEngine:
         self._opend_ok_at = datetime.now(timezone.utc)
         self._opend_down_notified = False
 
+    def _touch_heartbeat(self) -> None:
+        self._heartbeat_at = datetime.now(timezone.utc)
+
+    async def _watchdog_loop(self) -> None:
+        """Exit the process if main loops stop progressing (e.g. OpenD SDK hang)."""
+        while self._running:
+            await asyncio.sleep(WATCHDOG_POLL_SECONDS)
+            now = datetime.now(timezone.utc)
+            if not _heartbeat_stale(now, self._heartbeat_at):
+                continue
+            logger.error(
+                "monitor heartbeat stalled; exiting for LaunchAgent restart "
+                "(last touch %s, limit %.0fs)",
+                self._heartbeat_at,
+                HEARTBEAT_STALE_SECONDS,
+            )
+            os._exit(1)
+
     async def _note_opend_failure(self, exc: BaseException) -> None:
         if not opend_is_down(exc) or self._opend_down_notified:
             return
@@ -2427,12 +2495,15 @@ class MonitorEngine:
 
     async def _run_stream_loop(self) -> None:
         self._running = True
+        self._touch_heartbeat()
         logger.info("Monitor loop started (WebSocket)")
         await self._bootstrap()
         scan_task = asyncio.create_task(self._rest_scan_loop())
+        watchdog_task = asyncio.create_task(self._watchdog_loop())
         delay = 1
         try:
             while self._running:
+                self._touch_heartbeat()
                 config = self.load_config(force=True)
                 feed = config.scanner_feed or config.feed or self.settings.alpaca_feed
                 stream = AlpacaStream(self.settings, feed)
@@ -2467,8 +2538,9 @@ class MonitorEngine:
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 30)
         finally:
-            scan_task.cancel()
-            await asyncio.gather(scan_task, return_exceptions=True)
+            for task in (scan_task, watchdog_task):
+                task.cancel()
+            await asyncio.gather(scan_task, watchdog_task, return_exceptions=True)
 
     async def _bootstrap(self) -> None:
         config = self.load_config(force=True)
@@ -2509,6 +2581,7 @@ class MonitorEngine:
     async def _rest_scan_loop(self) -> None:
         await asyncio.sleep(20)
         while self._running:
+            self._touch_heartbeat()
             try:
                 config = self.load_config()
                 if self._stream_all_trades:
@@ -3016,13 +3089,18 @@ class MonitorEngine:
 
         Peak/trough updates run whenever the session is open so early dips are kept.
         Matching (alerts) stays gated on ``late_session`` / ``late_session_hours``.
+        Optional ``peak_hold_minutes`` / ``peak_hold_min_change`` also require the
+        current peak to be at least N minutes old and live gain still above the floor.
 
         Regular: halt / min_regular_touch pool. Premarket / after-hours: session peak
         >= condition.value only (no circuit breaker).
         """
         client = self._trend_moomoo or self.moomoo
         rebound_min = rule.condition.min_rebound_from_trough
-        if client is None or rebound_min is None:
+        hold_minutes = rule.condition.peak_hold_minutes
+        hold_floor = rule.condition.peak_hold_min_change
+        has_hold = hold_minutes is not None and hold_floor is not None
+        if client is None or (rebound_min is None and not has_hold):
             return []
         kind = rule.condition.type
         if kind is ConditionType.AFTERHOURS_GAIN:
@@ -3168,17 +3246,43 @@ class MonitorEngine:
                 turnover = quote_turnover(quote)
                 if turnover is None or turnover <= turnover_min:
                     continue
-            if peak <= trough:
-                continue
-            lift = quote.change_pct - trough
-            if lift < rebound_min:
-                continue
+            if rebound_min is not None:
+                if peak <= trough:
+                    continue
+                lift = quote.change_pct - trough
+                if lift < rebound_min:
+                    continue
+            if has_hold:
+                peaked_at = self.store.peak_at(day, key, session=trough_session)
+                if peaked_at is None:
+                    continue
+                age_sec = (datetime.now(timezone.utc) - peaked_at).total_seconds()
+                if age_sec < hold_minutes * 60:
+                    if self.verbose:
+                        logger.info(
+                            "  %s %s: peak hold %.1f/%.0f min — skip",
+                            rule.id,
+                            key,
+                            age_sec / 60,
+                            hold_minutes,
+                        )
+                    continue
+                if quote.change_pct <= hold_floor:
+                    if self.verbose:
+                        logger.info(
+                            "  %s %s: after peak hold gain %.1f%% <= %.0f%% — skip",
+                            rule.id,
+                            key,
+                            quote.change_pct,
+                            hold_floor,
+                        )
+                    continue
             if self.verbose:
                 logger.info(
                     "  %s %s: rebound %.1fpp (trough %.1f%% → %.1f%%, peak %.1f%%)",
                     rule.id,
                     key,
-                    lift,
+                    (quote.change_pct - trough) if rebound_min is not None else 0.0,
                     trough,
                     quote.change_pct,
                     peak,
@@ -5737,11 +5841,12 @@ class MonitorEngine:
             }
         if rule is not None and rule.condition.type is ConditionType.OVERNIGHT_GAIN:
             found = await client.overnight_quotes(symbols)
-            # 实体涨幅 = (现价 − 夜盘开盘) / 开盘; fall back to prior close.
+            # 实体涨幅 = (夜盘价 − 正规盘收盘 last_price) / last_price.
+            # Moomoo overnight_change_* is versus last_price, not stale prev_close.
             return {
                 symbol: entity_change_pct(
                     quote.price,
-                    quote.daily_open or quote.prev_close,
+                    quote.regular_price or quote.daily_open,
                 )
                 for symbol, quote in (found or {}).items()
             }

@@ -44,9 +44,11 @@ def test_rules_can_sit_under_their_session():
                         "condition": {
                             "type": "overnight_gain",
                             "value": 50,
-                            "min_rebound_from_trough": 10,
+                            "peak_hold_minutes": 10,
+                            "peak_hold_min_change": 20,
+                            "min_turnover": 10000,
                             "late_session": "overnight",
-                            "late_session_hours": 3.25,
+                            "late_session_hours": 4.5,
                         },
                     }
                 ]

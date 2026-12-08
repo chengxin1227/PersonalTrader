@@ -160,13 +160,24 @@ def test_peak_gains_keep_the_intraday_high(tmp_path):
 
 
 def test_peak_trough_tracks_low_after_high(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
     store = Store(tmp_path)
-    assert store.note_peak_trough("2026-10-09", "aaa", 80.0) == (80.0, 80.0)
-    assert store.note_peak_trough("2026-10-09", "AAA", 40.0) == (80.0, 40.0)
+    t0 = datetime(2026, 10, 9, 12, 0, tzinfo=timezone.utc)
+    assert store.note_peak_trough("2026-10-09", "aaa", 80.0, when=t0) == (80.0, 80.0)
+    assert store.peak_at("2026-10-09", "aaa") == t0
+    assert store.note_peak_trough(
+        "2026-10-09", "AAA", 40.0, when=t0 + timedelta(minutes=5)
+    ) == (80.0, 40.0)
+    # Dip does not move peak_at.
+    assert store.peak_at("2026-10-09", "aaa") == t0
     assert store.note_peak_trough("2026-10-09", "aaa", 55.0) == (80.0, 40.0)
-    assert store.note_peak_trough("2026-10-09", "aaa", 95.0) == (95.0, 95.0)
+    t1 = t0 + timedelta(minutes=20)
+    assert store.note_peak_trough("2026-10-09", "aaa", 95.0, when=t1) == (95.0, 95.0)
+    assert store.peak_at("2026-10-09", "aaa") == t1
     assert store.note_peak_trough("2026-10-09", "aaa", 70.0) == (95.0, 70.0)
     assert store.peak_trough("2026-10-09", "aaa") == (95.0, 70.0)
+    assert store.peak_at("2026-10-09", "aaa") == t1
     # Session namespaces stay independent of regular.
     assert store.note_peak_trough(
         "2026-10-09", "aaa", 60.0, session="afterhours"

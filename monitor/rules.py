@@ -740,11 +740,17 @@ def evaluate_afterhours_scan(
     if prior is not None:
         return prior
     regular_min = rule.condition.min_regular_change
+    regular_max = rule.condition.max_regular_change
     day_tiers = day_gain_tiers_for(rule)
     tiered_day = bool(rule.condition.day_gain_tiers)
     day_min = rule.condition.min_recent_day_change
     matched_tier = matched_day_gain_tier(rule, quote) if day_tiers else None
-    strict_session = regular_min is not None or day_min is not None or tiered_day
+    strict_session = (
+        regular_min is not None
+        or regular_max is not None
+        or day_min is not None
+        or tiered_day
+    )
     mark = session_mark_pct(rule, quote)
     if rule.condition.min_fade_from_high is None and not tiered_day:
         if rule.condition.min_prior_change is None and not strict_session:
@@ -769,6 +775,14 @@ def evaluate_afterhours_scan(
             return RuleEvaluation(
                 matched=False,
                 reason=f"regular change {shown} <= {regular_min:.2f}%",
+            )
+    if regular_max is not None:
+        regular = quote.regular_change_pct
+        if regular is None or regular >= regular_max:
+            shown = "n/a" if regular is None else f"{regular:.2f}%"
+            return RuleEvaluation(
+                matched=False,
+                reason=f"regular change {shown} >= {regular_max:.2f}%",
             )
     low_volume = _reject_low_volume(rule, quote)
     if low_volume is not None:

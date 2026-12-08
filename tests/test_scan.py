@@ -180,6 +180,44 @@ def test_afterhours_followthrough_requires_regular_gain_above_30():
     ).matched
 
 
+def test_afterhours_today_drop40_requires_regular_below_minus_40():
+    rule = Rule(
+        id="afterhours-today-drop40-5",
+        name="盘后涨超5%今天跌超40%的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.AFTERHOURS_GAIN,
+            value=5,
+            max_market_cap=1_000_000_000,
+            min_market_cap=1_000_000,
+            min_volume=10_000,
+            max_regular_change=-40,
+            intraday_touch=True,
+        ),
+    )
+    quote = _quote(volume=20_000)
+    quote.change_pct = 6.0
+    quote.session_high_pct = 8.0
+    quote.regular_change_pct = -40.1
+    assert evaluate_afterhours_scan(
+        rule, quote, market_cap=50_000_000, in_afterhours=True, cap_filtered=True
+    ).matched
+    quote.regular_change_pct = -40.0
+    assert not evaluate_afterhours_scan(
+        rule, quote, market_cap=50_000_000, in_afterhours=True, cap_filtered=True
+    ).matched
+    quote.regular_change_pct = -39.0
+    assert not evaluate_afterhours_scan(
+        rule, quote, market_cap=50_000_000, in_afterhours=True, cap_filtered=True
+    ).matched
+    quote.regular_change_pct = -50.0
+    quote.change_pct = 4.0
+    quote.session_high_pct = 4.5
+    assert not evaluate_afterhours_scan(
+        rule, quote, market_cap=50_000_000, in_afterhours=True, cap_filtered=True
+    ).matched
+
+
 def test_day30_stable_band_is_inclusive_through_the_open():
     rule = Rule(
         id="afterhours-day30-ah3",
@@ -1173,7 +1211,9 @@ def test_peak_rebound_rule_classifier():
         condition=Condition(
             type=ConditionType.AFTERHOURS_GAIN,
             value=50,
-            min_rebound_from_trough=10,
+            peak_hold_minutes=10,
+            peak_hold_min_change=20,
+            min_turnover=10_000,
             late_session="afterhours",
             late_session_hours=2.5,
         ),
@@ -1185,7 +1225,9 @@ def test_peak_rebound_rule_classifier():
         condition=Condition(
             type=ConditionType.PREMARKET_GAIN,
             value=50,
-            min_rebound_from_trough=10,
+            peak_hold_minutes=10,
+            peak_hold_min_change=20,
+            min_turnover=10_000,
             late_session="premarket",
             late_session_hours=3.25,
         ),
@@ -1197,9 +1239,11 @@ def test_peak_rebound_rule_classifier():
         condition=Condition(
             type=ConditionType.OVERNIGHT_GAIN,
             value=50,
-            min_rebound_from_trough=10,
+            peak_hold_minutes=10,
+            peak_hold_min_change=20,
+            min_turnover=10_000,
             late_session="overnight",
-            late_session_hours=3.25,
+            late_session_hours=4.5,
         ),
     )
     assert _is_peak_rebound_rule(ah)
@@ -1405,18 +1449,16 @@ def test_peak_rebound_skips_alert_when_entity_not_positive(tmp_path):
     asyncio.run(run())
 
 
-def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
-    """Overnight trough updates before midnight; matches only in late window on open day."""
+def test_overnight_peak_hold_tracks_peak_before_late_window(tmp_path):
+    """Overnight peak updates before late window; alerts only after late + peak hold."""
     import asyncio
-    from datetime import date, datetime
+    from datetime import date, datetime, timedelta, timezone
     from unittest.mock import AsyncMock, MagicMock, patch
-    from zoneinfo import ZoneInfo
 
     from monitor.engine import MonitorEngine
     from monitor.models import Quote
     from monitor.store import Store
 
-    ET = ZoneInfo("America/New_York")
     store = Store(tmp_path)
     engine = MonitorEngine.__new__(MonitorEngine)
     engine.store = store
@@ -1432,10 +1474,11 @@ def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
         condition=Condition(
             type=ConditionType.OVERNIGHT_GAIN,
             value=50,
-            min_rebound_from_trough=10,
+            peak_hold_minutes=10,
+            peak_hold_min_change=20,
+            min_turnover=10_000,
             late_session="overnight",
-            late_session_hours=4,
-            min_volume=10_000,
+            late_session_hours=4.5,
         ),
     )
     open_day = "2026-10-12"
@@ -1448,19 +1491,10 @@ def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
         daily_open=1.0,
         prev_close=1.0,
     )
-    quote_dip = Quote(
+    quote_hold = Quote(
         symbol="ON50",
-        price=1.5,
-        change_pct=50.0,
-        volume=50_000,
-        session_high_pct=80.0,
-        daily_open=1.0,
-        prev_close=1.0,
-    )
-    quote_lift = Quote(
-        symbol="ON50",
-        price=1.7,
-        change_pct=70.0,
+        price=1.4,
+        change_pct=40.0,
         volume=50_000,
         session_high_pct=80.0,
         daily_open=1.0,
@@ -1468,9 +1502,6 @@ def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
     )
 
     async def run() -> None:
-        early = datetime(2026, 10, 12, 22, 0, tzinfo=ET)
-        late = datetime(2026, 10, 13, 1, 0, tzinfo=ET)
-
         with (
             patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
             patch("monitor.engine.session_late_window", return_value=False),
@@ -1490,23 +1521,12 @@ def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
         assert store.overnight_peaks(open_day)["ON50"] == 80.0
         assert store.peak_trough(open_day, "ON50", session="overnight") == (80.0, 80.0)
 
-        with (
-            patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
-            patch("monitor.engine.session_late_window", return_value=False),
-            patch.object(
-                engine.moomoo,
-                "scan_overnight",
-                new=AsyncMock(return_value=[(quote_dip, 10_000_000)]),
-            ),
-            patch.object(
-                engine,
-                "_saved_overnight_quotes",
-                new=AsyncMock(return_value={"ON50": quote_dip}),
-            ),
-        ):
-            matched = await engine._match_peak_rebound_rule(rule)
-        assert matched == []
-        assert store.peak_trough(open_day, "ON50", session="overnight") == (80.0, 50.0)
+        old_peak = datetime.now(timezone.utc) - timedelta(minutes=15)
+        store.note_peak_trough(
+            open_day, "ON50", 81.0, session="overnight", when=old_peak
+        )
+        store.note_overnight_peak(open_day, "ON50", 81.0)
+        held = quote_hold.model_copy(update={"session_high_pct": 81.0})
 
         with (
             patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
@@ -1514,23 +1534,123 @@ def test_overnight_peak_rebound_tracks_trough_before_late_window(tmp_path):
             patch.object(
                 engine.moomoo,
                 "scan_overnight",
-                new=AsyncMock(return_value=[(quote_lift, 10_000_000)]),
+                new=AsyncMock(return_value=[(held, 10_000_000)]),
             ),
             patch.object(
                 engine,
                 "_saved_overnight_quotes",
-                new=AsyncMock(return_value={"ON50": quote_lift}),
+                new=AsyncMock(return_value={"ON50": held}),
             ),
         ):
             matched = await engine._match_peak_rebound_rule(rule)
         assert [q.symbol for q in matched] == ["ON50"]
-        assert store.peak_trough(open_day, "ON50", session="overnight") == (80.0, 50.0)
+
+    asyncio.run(run())
+
+
+def test_overnight_peak_rebound_requires_peak_hold(tmp_path):
+    """Late window still needs peak ≥10 min old and live gain > peak_hold_min_change."""
+    import asyncio
+    from datetime import date, datetime, timedelta, timezone
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+    from monitor.store import Store
+
+    store = Store(tmp_path)
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.verbose = False
+    engine.moomoo = MagicMock()
+    engine._trend_moomoo = None
+    engine._scan_log = {}
+
+    rule = Rule(
+        id="overnight-50-rebound",
+        name="夜盘涨超50%回升的股票",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.OVERNIGHT_GAIN,
+            value=50,
+            peak_hold_minutes=10,
+            peak_hold_min_change=20,
+            min_turnover=10_000,
+            late_session="overnight",
+            late_session_hours=4.5,
+        ),
+    )
+    open_day = "2026-10-12"
+    store.note_overnight_peak(open_day, "ON50", 80.0)
+
+    quote_lift = Quote(
+        symbol="ON50",
+        price=1.7,
+        change_pct=70.0,
+        volume=50_000,
+        session_high_pct=80.0,
+        daily_open=1.0,
+        prev_close=1.0,
+    )
+    quote_soft = Quote(
+        symbol="ON50",
+        price=1.18,
+        change_pct=18.0,
+        volume=50_000,
+        session_high_pct=80.0,
+        daily_open=1.0,
+        prev_close=1.0,
+    )
+    quote_thin = Quote(
+        symbol="ON50",
+        price=0.5,
+        change_pct=70.0,
+        volume=10_000,  # $5k turnover ≤ $10k
+        session_high_pct=81.0,
+        daily_open=1.0,
+        prev_close=1.0,
+    )
+
+    async def _match(quote: Quote) -> list:
+        with (
+            patch("monitor.engine.overnight_session_day", return_value=date(2026, 10, 12)),
+            patch("monitor.engine.session_late_window", return_value=True),
+            patch.object(
+                engine.moomoo,
+                "scan_overnight",
+                new=AsyncMock(return_value=[(quote, 10_000_000)]),
+            ),
+            patch.object(
+                engine,
+                "_saved_overnight_quotes",
+                new=AsyncMock(return_value={"ON50": quote}),
+            ),
+        ):
+            return await engine._match_peak_rebound_rule(rule)
+
+    async def run() -> None:
+        young_peak = datetime.now(timezone.utc) - timedelta(minutes=3)
+        store.note_peak_trough(
+            open_day, "ON50", 80.0, session="overnight", when=young_peak
+        )
+        assert await _match(quote_lift) == []
+
+        old_peak = datetime.now(timezone.utc) - timedelta(minutes=15)
+        store.note_peak_trough(
+            open_day, "ON50", 81.0, session="overnight", when=old_peak
+        )
+        store.note_overnight_peak(open_day, "ON50", 81.0)
+        soft = quote_soft.model_copy(update={"session_high_pct": 81.0})
+        lift = quote_lift.model_copy(update={"session_high_pct": 81.0})
+        assert await _match(soft) == []
+        assert await _match(quote_thin) == []
+        assert [q.symbol for q in await _match(lift)] == ["ON50"]
 
     asyncio.run(run())
 
 
 def test_overnight_peak_rebound_skips_alert_when_entity_not_positive(tmp_path):
-    """Overnight rebound with entity ≤0 must not fire."""
+    """Overnight peak-hold with entity ≤0 must not fire."""
     import asyncio
     from unittest.mock import AsyncMock
 
@@ -1559,10 +1679,11 @@ def test_overnight_peak_rebound_skips_alert_when_entity_not_positive(tmp_path):
         condition=Condition(
             type=ConditionType.OVERNIGHT_GAIN,
             value=50,
-            min_rebound_from_trough=10,
+            peak_hold_minutes=10,
+            peak_hold_min_change=20,
+            min_turnover=10_000,
             late_session="overnight",
-            late_session_hours=4,
-            min_volume=10_000,
+            late_session_hours=4.5,
         ),
     )
     quote = Quote(
@@ -2088,6 +2209,7 @@ def test_session50_singles_use_ths_rule_group_and_live_yaml():
         "afterhours-5d50to100-10",
         "afterhours-today50to100-10",
         "afterhours-today100-5",
+        "afterhours-today-drop40-5",
         "afterhours-10d100-board",
         "afterhours-50-rebound",
         "regular-halt50-fade-board",

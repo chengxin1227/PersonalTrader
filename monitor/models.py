@@ -46,6 +46,8 @@ class Condition(BaseModel):
     # Dollar volume floor (price × share volume), e.g. 5_000_000 = $5M 成交额.
     min_turnover: Optional[float] = None
     min_regular_change: Optional[float] = None
+    # Require regular-session change strictly below this (e.g. -40 → 今天跌超40%).
+    max_regular_change: Optional[float] = None
     min_regular_volume: Optional[float] = None
     min_prior_change: Optional[float] = None
     min_fade_from_high: Optional[float] = None
@@ -53,6 +55,10 @@ class Condition(BaseModel):
     max_fade_from_high: Optional[float] = None
     # Rebound: current gain >= post-peak trough + this many pp.
     min_rebound_from_trough: Optional[float] = None
+    # Peak hold: minutes after the session peak before an alert may fire.
+    peak_hold_minutes: Optional[int] = Field(default=None, ge=0)
+    # Peak hold: current session gain must be strictly above this % after the wait.
+    peak_hold_min_change: Optional[float] = None
     prior_change_lag_minutes: int = Field(default=5, ge=0)
     require_new_high: bool = False
     require_uptrend: bool = False

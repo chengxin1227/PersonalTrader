@@ -12,6 +12,7 @@ from monitor.moomoo_client import (
     is_otc_exchange,
     is_test_name,
     is_upward_halt,
+    overnight_session_open,
     unchanged_symbols,
     after_hours_range_pct,
     quote_from_after_hours,
@@ -140,7 +141,8 @@ def test_overnight_quote_uses_overnight_fields():
             "overnight_high_price": 1.3,
             "overnight_low_price": 1.0,
             "overnight_open_price": 1.05,
-            "prev_close_price": 1.0,
+            "last_price": 1.0,
+            "prev_close_price": 0.9,
         }
     )
     assert quote is not None
@@ -149,21 +151,46 @@ def test_overnight_quote_uses_overnight_fields():
     assert quote.change_pct == 20.0
     assert quote.volume == 55_000
     assert quote.daily_open == 1.05
-    assert quote.prev_close == 1.0
+    assert quote.regular_price == 1.0
+    assert quote.prev_close == 0.9
     assert quote.session_high_pct == pytest.approx(30.0)
     assert quote.session_low_pct == pytest.approx(0.0)
-    # Missing overnight open falls back to prior close for entity.
-    fallback = quote_from_overnight(
+    # Prefer last_price (regular close) over stale prev_close_price.
+    chga = quote_from_overnight(
         {
-            "code": "US.ABCD",
-            "name": "Example",
-            "overnight_price": 1.5,
-            "overnight_change_rate": 50.0,
-            "prev_close_price": 1.0,
+            "code": "US.CHGA",
+            "name": "Change Agents",
+            "overnight_price": 1.12,
+            "overnight_change_rate": -3.448,
+            "overnight_volume": 10_001,
+            "last_price": 1.16,
+            "prev_close_price": 0.626,
         }
     )
-    assert fallback is not None
-    assert fallback.daily_open == 1.0
+    assert chga is not None
+    assert chga.daily_open == pytest.approx(1.16)
+    assert chga.regular_price == pytest.approx(1.16)
+    assert overnight_session_open(
+        1.12, -3.448, regular_close=1.16, prev_close=0.626
+    ) == pytest.approx(1.16)
+    # Without last_price, recover base from change_rate (≠ stale prev close).
+    recovered = quote_from_overnight(
+        {
+            "code": "US.TAOP",
+            "name": "Taoping",
+            "overnight_price": 0.28,
+            "overnight_change_rate": 48.936,
+            "overnight_volume": 10_001,
+            "prev_close_price": 0.197,
+        }
+    )
+    assert recovered is not None
+    assert recovered.daily_open == pytest.approx(0.28 / 1.48936)
+    assert recovered.daily_open != pytest.approx(0.197)
+    from monitor.engine import entity_change_pct
+
+    assert entity_change_pct(1.12, chga.regular_price) == pytest.approx(-3.448, abs=1e-3)
+    assert entity_change_pct(0.28, recovered.daily_open) == pytest.approx(48.936)
     assert quote_from_overnight({"code": "US.ABCD", "overnight_price": 1.2}) is None
     assert session_mark(
         {"overnight_price": 1.2, "overnight_volume": 1000}, "overnight"

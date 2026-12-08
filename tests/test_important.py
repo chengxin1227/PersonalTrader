@@ -63,6 +63,7 @@ def test_rules_yaml_loads_important_block():
         "afterhours-5d50to100-10",
         "afterhours-today50to100-10",
         "afterhours-today100-5",
+        "afterhours-today-drop40-5",
         "afterhours-10d100-board",
         "afterhours-50-rebound",
         "regular-halt50-fade-board",
@@ -129,6 +130,21 @@ def test_rules_yaml_loads_important_block():
     assert live_today100.condition.intraday_touch is True
     assert live_today100.condition.min_session_elapsed_minutes == 15
     assert _is_high_priority(live.important, live_today100)
+    live_today_drop = next(
+        rule for rule in live.rules if rule.id == "afterhours-today-drop40-5"
+    )
+    assert live_today_drop.name == "盘后涨超5%今天跌超40%的股票"
+    assert live_today_drop.notify == "Important-reminder"
+    assert live_today_drop.once_per_session is True
+    assert live_today_drop.condition.value == 5
+    assert live_today_drop.condition.max_regular_change == -40
+    assert live_today_drop.condition.min_recent_day_change is None
+    assert live_today_drop.condition.intraday_touch is True
+    assert live_today_drop.condition.min_session_elapsed_minutes == 15
+    assert live_today_drop.condition.min_volume == 10_000
+    assert live_today_drop.condition.min_market_cap == 1_000_000
+    assert live_today_drop.condition.max_market_cap == 1_000_000_000
+    assert _is_high_priority(live.important, live_today_drop)
     live_10d = next(rule for rule in live.rules if rule.id == "afterhours-10d100-board")
     assert live_10d.name == "过去10日超100%的股票"
     assert live_10d.board_notify is False
@@ -143,7 +159,11 @@ def test_rules_yaml_loads_important_block():
     assert live_ah_rebound.notify == "Important-reminder"
     assert live_ah_rebound.once_per_session is True
     assert live_ah_rebound.condition.value == 50
-    assert live_ah_rebound.condition.min_rebound_from_trough == 10
+    assert live_ah_rebound.condition.min_rebound_from_trough is None
+    assert live_ah_rebound.condition.min_volume is None
+    assert live_ah_rebound.condition.min_turnover == 10_000
+    assert live_ah_rebound.condition.peak_hold_minutes == 10
+    assert live_ah_rebound.condition.peak_hold_min_change == 20
     assert live_ah_rebound.condition.late_session == "afterhours"
     assert live_ah_rebound.condition.late_session_hours == 2.5
     assert _is_high_priority(live.important, live_ah_rebound)
@@ -173,7 +193,11 @@ def test_rules_yaml_loads_important_block():
     assert live_pm_rebound.notify == "Premarket-50-rebound"
     assert live_pm_rebound.once_per_session is True
     assert live_pm_rebound.condition.value == 50
-    assert live_pm_rebound.condition.min_rebound_from_trough == 10
+    assert live_pm_rebound.condition.min_rebound_from_trough is None
+    assert live_pm_rebound.condition.min_volume is None
+    assert live_pm_rebound.condition.min_turnover == 10_000
+    assert live_pm_rebound.condition.peak_hold_minutes == 10
+    assert live_pm_rebound.condition.peak_hold_min_change == 20
     assert live_pm_rebound.condition.late_session == "premarket"
     assert live_pm_rebound.condition.late_session_hours == 3.25
     assert not _is_high_priority(live.important, live_pm_rebound)
@@ -184,9 +208,13 @@ def test_rules_yaml_loads_important_block():
     assert live_on_rebound.once_per_session is True
     assert live_on_rebound.condition.type is ConditionType.OVERNIGHT_GAIN
     assert live_on_rebound.condition.value == 50
-    assert live_on_rebound.condition.min_rebound_from_trough == 10
+    assert live_on_rebound.condition.min_rebound_from_trough is None
+    assert live_on_rebound.condition.min_volume is None
+    assert live_on_rebound.condition.min_turnover == 10_000
+    assert live_on_rebound.condition.peak_hold_minutes == 10
+    assert live_on_rebound.condition.peak_hold_min_change == 20
     assert live_on_rebound.condition.late_session == "overnight"
-    assert live_on_rebound.condition.late_session_hours == 4
+    assert live_on_rebound.condition.late_session_hours == 4.5
     assert not _is_high_priority(live.important, live_on_rebound)
 
     config = load_rules(_rules_catalog_path())
@@ -289,17 +317,16 @@ def test_rules_yaml_loads_important_block():
     assert rebound.once_per_session is True
     assert rebound.condition.min_volume is None
     assert rebound.condition.min_turnover == 5_000_000
+    # Catalog bak may still use trough rebound; live yaml is asserted above.
     ah_rebound = next(rule for rule in config.rules if rule.id == "afterhours-50-rebound")
     assert ah_rebound.name == "盘后涨超50%回升的股票"
     assert ah_rebound.condition.value == 50
-    assert ah_rebound.condition.min_rebound_from_trough == 10
     assert ah_rebound.condition.late_session == "afterhours"
     assert ah_rebound.condition.late_session_hours == 2.5
     assert ah_rebound.once_per_session is True
     pm_rebound = next(rule for rule in config.rules if rule.id == "premarket-50-rebound")
     assert pm_rebound.name == "盘前涨超50%回升的股票"
     assert pm_rebound.condition.value == 50
-    assert pm_rebound.condition.min_rebound_from_trough == 10
     assert pm_rebound.condition.late_session == "premarket"
     assert pm_rebound.condition.late_session_hours == 3.25
     assert pm_rebound.once_per_session is True

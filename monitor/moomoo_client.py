@@ -1271,13 +1271,12 @@ class MoomooClient:
         acc.sort = SortDir.DESCEND
         acc.days = 1
         filters = [acc]
-        if min_volume is not None:
-            volume = AccumulateFilter()
-            volume.stock_field = StockField.VOLUME
-            volume.days = 1
-            volume.filter_min = min_volume
-            volume.is_no_filter = False
-            filters.append(volume)
+        volume = AccumulateFilter()
+        volume.stock_field = StockField.VOLUME
+        volume.days = 1
+        volume.filter_min = float(min_volume) if min_volume is not None else 0
+        volume.is_no_filter = False
+        filters.append(volume)
         if min_market_cap is not None or max_market_cap is not None:
             cap = SimpleFilter()
             cap.stock_field = StockField.MARKET_VAL

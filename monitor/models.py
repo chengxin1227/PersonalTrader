@@ -53,6 +53,8 @@ class Condition(BaseModel):
     min_fade_from_high: Optional[float] = None
     # Near-peak hold: peak − current must be strictly below this many pp.
     max_fade_from_high: Optional[float] = None
+    max_change: Optional[float] = None
+    max_peak_change: Optional[float] = None
     # Rebound: current gain >= post-peak trough + this many pp.
     min_rebound_from_trough: Optional[float] = None
     # Peak hold: minutes after the session peak before an alert may fire.
@@ -230,6 +232,8 @@ class ImportantReminderConfig(BaseModel):
     sync_watchlist: bool = False
     # True → Pushover high priority (重点提醒); False → normal priority.
     high_priority: bool = True
+    # Optional: include top N matching stocks from rule_ids ranked by current gain.
+    top_n: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("key", "label")
     @classmethod

@@ -142,6 +142,18 @@ def is_overnight(moment: datetime | None = None) -> bool:
     return overnight_session_day(moment) is not None
 
 
+def trading_cycle_day(moment: datetime | None = None) -> date:
+    """Trading-day key that rolls at overnight open (20:00 ET ≈ 14:00 NZ).
+
+    One cycle is 夜盘 (20:00–04:00) → 盘前 (04:00–09:30) → 盘中 (09:30–16:00) → 盘后 (16:00–20:00).
+    Rolling at 20:00 ET keeps 今日自选 / 今日重点 / 夜盘 rule groups intact across midnight ET.
+    """
+    current = now_et(moment)
+    if current.time() >= OVERNIGHT_START:
+        return current.date() + timedelta(days=1)
+    return current.date()
+
+
 def regular_close_approach(moment: datetime | None = None, minutes: int = 10) -> bool:
     """True during the last `minutes` of the regular session, before 16:00 ET."""
     current = now_et(moment)

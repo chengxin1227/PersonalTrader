@@ -485,3 +485,16 @@ def test_session_board_slot_five_minute_interval():
     assert session_board_slot("regular", datetime(2026, 10, 6, 11, 7, tzinfo=ET)) == datetime(
         2026, 10, 6, 11, 0, tzinfo=ET
     )
+
+
+def test_trading_cycle_day_rolls_at_overnight_open():
+    from datetime import date
+    from monitor.session import trading_cycle_day
+
+    # 19:59 ET (end of AH) stays on Monday; 20:00 ET (overnight open) rolls to Tuesday.
+    assert trading_cycle_day(datetime(2026, 10, 12, 19, 59, tzinfo=ET)) == date(2026, 10, 12)
+    assert trading_cycle_day(datetime(2026, 10, 12, 20, 0, tzinfo=ET)) == date(2026, 10, 13)
+    # Midnight ET during overnight does NOT roll again.
+    assert trading_cycle_day(datetime(2026, 10, 13, 0, 5, tzinfo=ET)) == date(2026, 10, 13)
+    assert trading_cycle_day(datetime(2026, 10, 13, 4, 0, tzinfo=ET)) == date(2026, 10, 13)
+    assert trading_cycle_day(datetime(2026, 10, 13, 16, 0, tzinfo=ET)) == date(2026, 10, 13)

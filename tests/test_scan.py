@@ -2205,12 +2205,11 @@ def test_session50_singles_use_ths_rule_group_and_live_yaml():
     # Review rebuild: live yaml currently has halt50 pool board + rebound only.
     assert {rule.id for rule in config.rules} >= {
         "afterhours-top5",
-        "afterhours-5d100-5",
-        "afterhours-5d50to100-10",
-        "afterhours-today50to100-10",
-        "afterhours-today100-5",
+        "afterhours-5d50-10",
+        "afterhours-5d50-10-board",
+        "afterhours-today50-10",
+        "afterhours-today50-10-board",
         "afterhours-today-drop40-5",
-        "afterhours-10d100-board",
         "afterhours-50-rebound",
         "regular-halt50-fade-board",
         "regular-halt50-rebound",

@@ -43,12 +43,12 @@ def test_rules_yaml_loads_important_block():
         ("regular-buy", "12:30", "盘中买入", True),
         ("regular-sell", "15:00", "盘中卖出", True),
         ("afterhours-open-buy", "16:15", "盘后开始买入", False),
-        ("afterhours-mid-buy", "17:45", "盘后中期买入", False),
+        ("afterhours-mid-buy", "17:30", "盘后中期买入", False),
         ("afterhours-open-mid-sell", "19:00", "盘后开始和中期卖出", False),
         ("afterhours-late-buy", "19:45", "盘后后期买入", False),
         ("afterhours-late-sell", "04:30", "盘后后期卖出", False),
     ]
-    assert live.important.watched_symbols.symbols == ["AEHL", "OMH"]
+    assert live.important.watched_symbols.symbols == ["AEHL", "OMSW"]
     assert live.important.watched_symbols.min_change == 10
     # All singles → 今日自选 (半点榜默认不进). Lists below unused (kept empty).
     assert live.important.watchlist.always == []
@@ -59,12 +59,11 @@ def test_rules_yaml_loads_important_block():
     assert live.important.watchlist.reminder_sync == []
     assert [rule.id for rule in live.rules] == [
         "afterhours-top5",
-        "afterhours-5d100-5",
-        "afterhours-5d50to100-10",
-        "afterhours-today50to100-10",
-        "afterhours-today100-5",
+        "afterhours-5d50-10",
+        "afterhours-5d50-10-board",
+        "afterhours-today50-10",
+        "afterhours-today50-10-board",
         "afterhours-today-drop40-5",
-        "afterhours-10d100-board",
         "afterhours-50-rebound",
         "regular-halt50-fade-board",
         "regular-halt50-rebound",
@@ -85,77 +84,73 @@ def test_rules_yaml_loads_important_block():
     assert live_top5.condition.min_volume == 100_000
     assert live_top5.condition.min_market_cap == 1_000_000
     assert live_top5.condition.max_market_cap == 1_000_000_000
-    live_5d100 = next(rule for rule in live.rules if rule.id == "afterhours-5d100-5")
-    assert live_5d100.name == "盘后涨超5%过去5天涨超100%的股票"
-    assert live_5d100.notify == "Important-reminder"
-    assert live_5d100.once_per_session is True
-    assert live_5d100.condition.value == 5
-    assert live_5d100.condition.min_recent_day_change == 100
-    assert live_5d100.condition.recent_day_count == 5
-    assert live_5d100.condition.intraday_touch is True
-    assert live_5d100.condition.recent_day_close is True
-    assert live_5d100.condition.min_session_elapsed_minutes == 15
-    assert _is_high_priority(live.important, live_5d100)
-    live_5d50 = next(rule for rule in live.rules if rule.id == "afterhours-5d50to100-10")
-    assert live_5d50.name == "盘后涨超10%过去5天涨超50到100%的股票"
-    assert live_5d50.notify == "Past-5d-50"
+    live_5d50 = next(rule for rule in live.rules if rule.id == "afterhours-5d50-10")
+    assert live_5d50.name == "盘后涨超10%过去5天涨超50%的股票"
+    assert live_5d50.notify == "Important-reminder"
     assert live_5d50.once_per_session is True
     assert live_5d50.condition.value == 10
     assert live_5d50.condition.min_recent_day_change == 50
-    assert live_5d50.condition.max_recent_day_change == 100
+    assert live_5d50.condition.max_recent_day_change is None
+    assert live_5d50.condition.recent_day_count == 5
     assert live_5d50.condition.recent_day_close is True
     assert live_5d50.condition.intraday_touch is True
     assert live_5d50.condition.min_session_elapsed_minutes == 15
-    assert not _is_high_priority(live.important, live_5d50)
-    live_today50 = next(rule for rule in live.rules if rule.id == "afterhours-today50to100-10")
-    assert live_today50.name == "盘后涨超10%今天涨超50到100%的股票"
-    assert live_today50.notify == "Past-5d-50"
+    assert _is_high_priority(live.important, live_5d50)
+    live_5d50_board = next(
+        rule for rule in live.rules if rule.id == "afterhours-5d50-10-board"
+    )
+    assert live_5d50_board.name == live_5d50.name
+    assert live_5d50_board.board_notify is False
+    assert live_5d50_board.condition.value == 10
+    assert live_5d50_board.condition.min_recent_day_change == 50
+    assert live_5d50_board.condition.recent_day_count == 5
+    assert live_5d50_board.condition.recent_day_close is True
+    assert live_5d50_board.condition.intraday_touch is True
+    assert live_5d50_board.condition.top_n == 50
+    assert live_5d50_board.condition.board_interval_minutes == 5
+    assert live_5d50_board.condition.min_session_elapsed_minutes == 15
+    live_today50 = next(rule for rule in live.rules if rule.id == "afterhours-today50-10")
+    assert live_today50.name == "盘后涨超10%今天涨超50%的股票"
+    assert live_today50.notify == "Important-reminder"
     assert live_today50.once_per_session is True
     assert live_today50.condition.value == 10
     assert live_today50.condition.min_recent_day_change == 50
-    assert live_today50.condition.max_recent_day_change == 100
+    assert live_today50.condition.max_recent_day_change is None
     assert live_today50.condition.recent_day_count == 1
     assert live_today50.condition.recent_day_close is True
     assert live_today50.condition.intraday_touch is True
     assert live_today50.condition.min_session_elapsed_minutes == 15
-    assert not _is_high_priority(live.important, live_today50)
-    live_today100 = next(rule for rule in live.rules if rule.id == "afterhours-today100-5")
-    assert live_today100.name == "盘后涨超5%今天涨超100%的股票"
-    assert live_today100.notify == "Important-reminder"
-    assert live_today100.once_per_session is True
-    assert live_today100.condition.value == 5
-    assert live_today100.condition.min_recent_day_change == 100
-    assert live_today100.condition.recent_day_count == 1
-    assert live_today100.condition.recent_day_close is True
-    assert live_today100.condition.intraday_touch is True
-    assert live_today100.condition.min_session_elapsed_minutes == 15
-    assert _is_high_priority(live.important, live_today100)
+    assert _is_high_priority(live.important, live_today50)
+    live_today50_board = next(
+        rule for rule in live.rules if rule.id == "afterhours-today50-10-board"
+    )
+    assert live_today50_board.name == live_today50.name
+    assert live_today50_board.board_notify is False
+    assert live_today50_board.condition.value == 10
+    assert live_today50_board.condition.min_recent_day_change == 50
+    assert live_today50_board.condition.recent_day_count == 1
+    assert live_today50_board.condition.recent_day_close is True
+    assert live_today50_board.condition.intraday_touch is True
+    assert live_today50_board.condition.top_n == 50
+    assert live_today50_board.condition.board_interval_minutes == 5
+    assert live_today50_board.condition.min_session_elapsed_minutes == 15
     live_today_drop = next(
         rule for rule in live.rules if rule.id == "afterhours-today-drop40-5"
     )
-    assert live_today_drop.name == "盘后涨超5%今天跌超40%的股票"
+    assert live_today_drop.name == "盘后涨超10%今天跌超40%的股票"
     assert live_today_drop.notify == "Important-reminder"
     assert live_today_drop.once_per_session is True
-    assert live_today_drop.condition.value == 5
+    assert live_today_drop.condition.value == 10
     assert live_today_drop.condition.max_regular_change == -40
     assert live_today_drop.condition.min_recent_day_change is None
     assert live_today_drop.condition.intraday_touch is True
-    assert live_today_drop.condition.min_session_elapsed_minutes == 15
+    assert live_today_drop.condition.min_session_elapsed_minutes is None
     assert live_today_drop.condition.min_volume == 10_000
     assert live_today_drop.condition.min_market_cap == 1_000_000
     assert live_today_drop.condition.max_market_cap == 1_000_000_000
     assert _is_high_priority(live.important, live_today_drop)
-    live_10d = next(rule for rule in live.rules if rule.id == "afterhours-10d100-board")
-    assert live_10d.name == "过去10日超100%的股票"
-    assert live_10d.board_notify is False
-    assert live_10d.condition.min_recent_day_change == 100
-    assert live_10d.condition.recent_day_count == 10
-    assert live_10d.condition.recent_day_close is True
-    assert live_10d.condition.recent_day_include_today is True
-    assert live_10d.condition.top_n == 50
-    assert live_10d.condition.board_interval_minutes == 5
     live_ah_rebound = next(rule for rule in live.rules if rule.id == "afterhours-50-rebound")
-    assert live_ah_rebound.name == "盘后涨超50%回升的股票"
+    assert live_ah_rebound.name == "盘后涨超50%的股票"
     assert live_ah_rebound.notify == "Important-reminder"
     assert live_ah_rebound.once_per_session is True
     assert live_ah_rebound.condition.value == 50
@@ -173,23 +168,27 @@ def test_rules_yaml_loads_important_block():
     assert live_fade.condition.min_fade_from_high == 0
     assert live_fade.condition.min_turnover == 5_000_000
     live_rebound = next(rule for rule in live.rules if rule.id == "regular-halt50-rebound")
-    assert live_rebound.name == "盘中熔断或50%回升的股票"
+    assert live_rebound.name == "盘中熔断或50%的股票"
     assert live_rebound.notify == "Important-reminder"
     assert _is_high_priority(live.important, live_rebound)
-    assert live_rebound.condition.min_rebound_from_trough == 10
+    assert live_rebound.condition.min_rebound_from_trough is None
+    assert live_rebound.condition.peak_hold_minutes is None
+    assert live_rebound.condition.peak_hold_min_change is None
     assert live_rebound.condition.late_session_hours == 3.75
     assert live_rebound.once_per_session is True
     assert live_rebound.condition.min_turnover == 5_000_000
     live_near = next(rule for rule in live.rules if rule.id == "regular-near-peak-35")
-    assert live_near.name == "盘中涨超35%的股票"
-    assert live_near.condition.value == 35
-    assert live_near.condition.max_fade_from_high == 10
+    assert live_near.name == "盘中涨幅30%-50%的股票"
+    assert live_near.condition.value == 30
+    assert live_near.condition.max_change == 50
+    assert live_near.condition.max_peak_change == 50
+    assert live_near.condition.max_fade_from_high is None
     assert live_near.condition.min_turnover == 5_000_000
     assert live_near.condition.late_session_hours == 3.75
     assert live_near.condition.late_session_end_hours == 2
     assert live_near.once_per_session is True
     live_pm_rebound = next(rule for rule in live.rules if rule.id == "premarket-50-rebound")
-    assert live_pm_rebound.name == "盘前涨超50%回升的股票"
+    assert live_pm_rebound.name == "盘前涨超50%的股票"
     assert live_pm_rebound.notify == "Premarket-50-rebound"
     assert live_pm_rebound.once_per_session is True
     assert live_pm_rebound.condition.value == 50
@@ -202,7 +201,7 @@ def test_rules_yaml_loads_important_block():
     assert live_pm_rebound.condition.late_session_hours == 3.25
     assert not _is_high_priority(live.important, live_pm_rebound)
     live_on_rebound = next(rule for rule in live.rules if rule.id == "overnight-50-rebound")
-    assert live_on_rebound.name == "夜盘涨超50%回升的股票"
+    assert live_on_rebound.name == "夜盘涨超50%的股票"
     assert live_on_rebound.notify == "Overnight-50-rebound"
     assert live_on_rebound.group == "夜盘"
     assert live_on_rebound.once_per_session is True

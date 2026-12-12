@@ -2214,6 +2214,8 @@ def test_session50_singles_use_ths_rule_group_and_live_yaml():
         "regular-halt50-fade-board",
         "regular-halt50-rebound",
         "regular-near-peak-35",
+        "premarket-5d50-10",
+        "premarket-5d50-10-board",
         "premarket-50-rebound",
         "overnight-50-rebound",
     }

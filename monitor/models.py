@@ -234,6 +234,8 @@ class ImportantReminderConfig(BaseModel):
     high_priority: bool = True
     # Optional: include top N matching stocks from rule_ids ranked by current gain.
     top_n: Optional[int] = Field(default=None, ge=1)
+    # True → list every regular-session upward halt recorded today.
+    include_upward_halts: bool = False
 
     @field_validator("key", "label")
     @classmethod

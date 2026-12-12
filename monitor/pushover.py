@@ -164,11 +164,14 @@ class PushoverClient:
         url: str | None = None,
         url_title: str = "打开同花顺",
         html: bool = False,
+        monospace: bool = False,
         token: str | None = None,
         priority: int | None = None,
         sound: str | None = None,
         ttl: int | None = None,
     ) -> None:
+        if html and monospace:
+            raise RuntimeError("Pushover html and monospace cannot be combined")
         app_token = token or self._settings.pushover_token
         if not app_token or not self._settings.pushover_user:
             raise RuntimeError("PUSHOVER_TOKEN and PUSHOVER_USER are not set")
@@ -184,6 +187,8 @@ class PushoverClient:
             payload["sound"] = sound
         if html:
             payload["html"] = "1"
+        if monospace:
+            payload["monospace"] = "1"
         if url:
             payload["url"] = url[:512]
             payload["url_title"] = url_title[:100]

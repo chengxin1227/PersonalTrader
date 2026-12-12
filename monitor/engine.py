@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from collections.abc import Iterable
 from typing import Any, Optional
@@ -34,7 +36,7 @@ from monitor.models import (
 from monitor.notify import NotifyRoutes
 from monitor.quotes import apply_quote, apply_trade, previous_price
 from monitor.problems import ProblemLatch, problem_notice
-from monitor.pushover import PushoverClient
+from monitor.pushover import PushoverClient, _style_line
 from monitor.rules import (
     evaluate_afterhours_scan,
     evaluate_last_hour_scan,
@@ -45,6 +47,7 @@ from monitor.rules import (
     evaluate_rule,
     hour_change_pct,
     fade_leaderboard_line,
+    format_price,
     leaderboard_line,
     load_rules,
     REGULAR_HALT50_FADE_THS_50,
@@ -78,7 +81,6 @@ from monitor.session import (
     session_open_window,
     afterhours_stable_due,
     afterhours_stable_missed,
-    check_reminder_text,
     due_check_reminders,
     et_session_name,
     extended_session_open,
@@ -98,7 +100,7 @@ from monitor.session import (
     seconds_until_extended_open,
 )
 from monitor.slack import SlackClient
-from monitor.quote_link import quote_url
+from monitor.quote_link import page_url, quote_url
 from monitor.repeat_alerts import with_repeat_history
 from monitor import store as store_mod
 from monitor.store import Store
@@ -171,6 +173,81 @@ def _is_peak_rebound_rule(rule: Rule) -> bool:
             ConditionType.REGULAR_GAIN,
         }
     )
+
+
+_REMINDER_ROW = re.compile(r"^([A-Z0-9.]+)(\u00a0+.*)$")
+# Wider than single-alert FIELD_GAP so proportional HTML rows still separate columns.
+REMINDER_GAP = "\u00a0" * 8
+# Long enough to fill one Pushover line, short enough not to wrap.
+REMINDER_DIVIDER = "– " * 21 + "–"
+
+
+def _reminder_stock_fields(symbol: str, quote: Quote | None) -> tuple[str, str, str]:
+    """Ticker, session change, and price using the same text as other alert rows."""
+    change = None if quote is None else quote.change_pct
+    price = None if quote is None else quote.price
+    change_text = "n/a" if change is None else f"{change:+.1f}%"
+    price_text = "" if price is None else format_price(price)
+    return symbol, change_text, price_text
+
+
+def _reminder_body(label: str, extra_lines: list[str] | None) -> str:
+    """Stock lists are the body. A reminder with no list keeps the label as the body."""
+    if extra_lines:
+        return "\n".join(extra_lines)
+    return label
+
+
+def _align_reminder_rows(rows: list[tuple[str, str, str]]) -> list[str]:
+    """Pad ticker, change, and price so the three columns line up."""
+    if not rows:
+        return []
+    symbol_width = max(len(symbol) for symbol, _change, _price in rows)
+    change_width = max(len(change) for _symbol, change, _price in rows)
+    price_width = max(len(price) for _symbol, _change, price in rows)
+    lines: list[str] = []
+    for symbol, change, price in rows:
+        lines.append(
+            symbol
+            + ("\u00a0" * (symbol_width - len(symbol)))
+            + REMINDER_GAP
+            + ("\u00a0" * (change_width - len(change)))
+            + change
+            + REMINDER_GAP
+            + ("\u00a0" * (price_width - len(price)))
+            + price
+        )
+    return lines
+
+
+def _reminder_pushover_html(text: str) -> str:
+    """Link each reminder ticker the same way other Pushover alerts do."""
+    rendered: list[str] = []
+    for raw in text.splitlines():
+        match = _REMINDER_ROW.match(raw)
+        if match is None:
+            escaped = html.escape(raw)
+            if raw.startswith("盘后涨超10%") or raw.startswith("今日盘后"):
+                escaped = f"<b>{escaped}</b>"
+            rendered.append(escaped)
+            continue
+        symbol, _rest = match.groups()
+        # Same linker as single alerts and boards: ticker is the link, gaps match FIELD_GAP.
+        rendered.append(_style_line(raw, quote_url(symbol)))
+    return "\n".join(rendered)
+
+
+def _reminder_slack_links(text: str) -> str:
+    """Link each reminder ticker to the Moomoo quote page, like other Slack alerts."""
+    rendered: list[str] = []
+    for raw in text.splitlines():
+        match = _REMINDER_ROW.match(raw)
+        if match is None:
+            rendered.append(raw)
+            continue
+        symbol, rest = match.groups()
+        rendered.append(f"<{page_url(symbol)}|{symbol}>{rest}")
+    return "\n".join(rendered)
 
 
 def _is_near_peak_rule(rule: Rule) -> bool:
@@ -2118,7 +2195,7 @@ class MonitorEngine:
         top_n_by_key = {
             item.key: item.top_n for item in config.important.reminders
         }
-        pending: list[tuple[str, str, str, list[Rule], bool, bool, int | None]] = []
+        pending: list[tuple[str, str, str, list[Rule], bool, bool, int | None, bool]] = []
         async with self._lock:
             state = self.store.load_state()
             sent = state.get("check_reminders")
@@ -2149,20 +2226,27 @@ class MonitorEngine:
                         bool(sync_by_key.get(reminder.key)),
                         bool(reminder.high_priority),
                         top_n_by_key.get(reminder.key),
+                        bool(reminder.include_upward_halts),
                     )
                 )
-        for stamp, key, label, rules, sync_watchlist, high_priority, top_n in pending:
+        for stamp, key, label, rules, sync_watchlist, high_priority, top_n, include_halts in pending:
             try:
-                extra_lines = (
-                    await self._reminder_top_lines(rules, top_n)
-                    if top_n and rules
-                    else None
-                )
+                extra_lines: list[str] = []
+                if top_n and rules:
+                    extra_lines.extend(await self._reminder_top_lines(rules, top_n))
+                if include_halts:
+                    extra_lines.extend(await self._reminder_halt_lines(config))
+                names = [rule.name for rule in rules]
+                if include_halts:
+                    names.append("盘中涨停的股票")
                 await self._deliver_check_reminder(
                     label,
-                    [rule.name for rule in rules],
+                    names,
                     high_priority=high_priority,
-                    extra_lines=extra_lines,
+                    extra_lines=extra_lines or None,
+                    blank_before_extra=bool(extra_lines),
+                    link_symbols=bool(extra_lines),
+                    monospace=False,
                 )
                 if sync_watchlist and rules:
                     await self._sync_important_reminder_watchlist(config, rules)
@@ -2217,34 +2301,124 @@ class MonitorEngine:
                 logger.warning("同花顺 important reminder sync failed: %s", exc)
 
     async def _reminder_top_lines(self, rules: list[Rule], top_n: int) -> list[str]:
-        """Top N matching stocks across ``rules``, ranked by current session gain high→low."""
-        by_symbol: dict[str, Quote] = {}
+        """Each reminder rule's own top N, ranked by current session gain high→low."""
+        lines: list[str] = []
         for rule in rules:
+            if lines:
+                lines.extend(["", REMINDER_DIVIDER, ""])
+            lines.append(f"{rule.name}前{top_n}")
             try:
-                matched = await self._match_saved_day(rule)
+                if _is_leaderboard_rule(rule):
+                    matched = await self._reminder_board_leaders(rule, top_n)
+                else:
+                    matched = await self._match_saved_day(rule)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Reminder top-%d scan failed for %s: %s", top_n, rule.id, exc)
+                lines.append("（当前无达标股票）")
                 continue
-            for quote in matched:
-                key = quote.symbol.upper()
-                existing = by_symbol.get(key)
-                if existing is None or (quote.change_pct or float("-inf")) > (
-                    existing.change_pct or float("-inf")
-                ):
-                    by_symbol[key] = quote
-        if not by_symbol:
-            return ["（当前无达标股票）"]
-        ranked = sorted(
-            by_symbol.values(),
-            key=lambda item: item.change_pct if item.change_pct is not None else float("-inf"),
-            reverse=True,
-        )[:top_n]
-        lines: list[str] = []
-        for idx, quote in enumerate(ranked, start=1):
-            change = f"{quote.change_pct:+.1f}%" if quote.change_pct is not None else "n/a"
-            price = f"  ${quote.price:.2f}" if quote.price is not None else ""
-            lines.append(f"{idx}. {quote.symbol}  {change}{price}")
+            ranked = sorted(
+                matched,
+                key=lambda item: item.change_pct
+                if item.change_pct is not None
+                else float("-inf"),
+                reverse=True,
+            )[:top_n]
+            if not ranked:
+                lines.append("（当前无达标股票）")
+                continue
+            lines.extend(
+                _align_reminder_rows(
+                    [_reminder_stock_fields(quote.symbol, quote) for quote in ranked]
+                )
+            )
         return lines
+
+    async def _reminder_halt_lines(self, config: RulesConfig) -> list[str]:
+        """Upward-halt names that also qualify for regular-halt50-rebound."""
+        lines: list[str] = []
+        rule = next(
+            (
+                item
+                for item in config.rules
+                if item.enabled and item.id == "regular-halt50-rebound"
+            ),
+            None,
+        )
+        day = now_et().date().isoformat()
+        halted = {
+            symbol.strip().upper()
+            for symbol in self.store.session_symbols(day, "upward_halt")
+        }
+        pool = set(self._halt_or_day_pool_symbols(rule)) if rule is not None else set()
+        symbols = sorted(halted & pool) if rule is not None else sorted(halted)
+        if not symbols:
+            lines.append("（当前无涨停股票）")
+            return lines
+        client = self._trend_moomoo or self.moomoo
+        quotes: dict[str, Quote] = {}
+        if client is not None:
+            try:
+                quotes = await self._moomoo_snapshots(client, symbols)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Reminder halt snapshot failed: %s", exc)
+        if rule is not None:
+            turnover_min = rule.condition.min_turnover
+            kept: list[str] = []
+            for symbol in symbols:
+                quote = quotes.get(symbol)
+                if quote is None:
+                    continue
+                if turnover_min is not None:
+                    turnover = quote_turnover(quote)
+                    if turnover is None or turnover <= turnover_min:
+                        continue
+                kept.append(symbol)
+            symbols = kept
+            if symbols:
+                scores = await self._entity_changes(symbols, rule=rule)
+                symbols = [
+                    symbol
+                    for symbol in symbols
+                    if scores.get(symbol, float("-inf")) > 0
+                ]
+        if not symbols:
+            lines.append("（当前无涨停股票）")
+            return lines
+        ranked = sorted(
+            symbols,
+            key=lambda symbol: (
+                quotes[symbol].regular_change_pct
+                if symbol in quotes and quotes[symbol].regular_change_pct is not None
+                else (
+                    quotes[symbol].change_pct
+                    if symbol in quotes and quotes[symbol].change_pct is not None
+                    else float("-inf")
+                )
+            ),
+            reverse=True,
+        )
+        lines.extend(
+            _align_reminder_rows(
+                [_reminder_stock_fields(symbol, quotes.get(symbol)) for symbol in ranked]
+            )
+        )
+        return lines
+
+    async def _reminder_board_leaders(self, rule: Rule, top_n: int) -> list[Quote]:
+        """Current-gain leaders for a top-N board named on a timed reminder."""
+        board = rule
+        if rule.condition.top_n != top_n:
+            board = rule.model_copy(deep=True)
+            board.condition.top_n = top_n
+        kind = board.condition.type
+        volume = board.condition.min_volume
+        if kind is ConditionType.AFTERHOURS_GAIN:
+            return await self._top_afterhours_by_peak(board, volume)
+        if kind is ConditionType.PREMARKET_GAIN:
+            return await self._top_premarket_by_peak(board, volume)
+        if kind is ConditionType.REGULAR_GAIN:
+            return await self._top_regular_by_peak(board, volume)
+        return []
 
     async def _deliver_check_reminder(
         self,
@@ -2253,15 +2427,16 @@ class MonitorEngine:
         *,
         high_priority: bool = True,
         extra_lines: list[str] | None = None,
+        blank_before_extra: bool = False,
+        link_symbols: bool = False,
+        monospace: bool = False,
     ) -> None:
-        text = check_reminder_text(label, names)
-        if extra_lines:
-            text = f"{text}\n" + "\n".join(extra_lines)
+        text = _reminder_body(label, extra_lines)
         routes = getattr(self, "routes", None)
         notify = CHECK_REMINDER_NOTIFY
         # Timed reminders → session Pushover app by current ET session.
         session = et_session_name() or "盘后"
-        title = "重要提醒" if high_priority else "提醒"
+        title = label
         slack_url = ""
         token = ""
         if routes is not None and routes.has_slack(notify):
@@ -2277,18 +2452,20 @@ class MonitorEngine:
         if self.pushover is not None and token:
             try:
                 await self.pushover.send_text(
-                    text,
+                    _reminder_pushover_html(text) if link_symbols else text,
                     title=title,
                     token=token,
                     priority=1 if high_priority else None,
                     sound="pushover",
+                    html=link_symbols,
                 )
                 delivered = True
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
         if self.slack is not None and slack_url:
             try:
-                await self.slack.send_text(f"{title}\n{text}", webhook_url=slack_url)
+                slack_body = _reminder_slack_links(text) if link_symbols else text
+                await self.slack.send_text(f"{title}\n{slack_body}", webhook_url=slack_url)
                 delivered = True
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
@@ -4590,7 +4767,10 @@ class MonitorEngine:
         days = recent_trading_days(
             now_et().date(),
             rule.condition.recent_day_count,
-            include_end=_day_gain_include_today(rule, session_allows=False),
+            include_end=_day_gain_include_today(
+                rule,
+                session_allows=rule.condition.type is ConditionType.AFTERHOURS_GAIN,
+            ),
         )
         symbols: set[str] = set()
         for minimum in floors:
@@ -4619,12 +4799,45 @@ class MonitorEngine:
         if not marks:
             return []
         volume = int(min_volume) if min_volume is not None else None
+        quotes = list(marks.values())
         # value > 0 filters session gain; value <= 0 keeps the full pool ranked high→low.
+        # intraday_touch boards keep names that once hit the session high, even if
+        # the live gain has since faded below value. Rank still uses current gain.
         min_change = (
             rule.condition.value if rule.condition.value > 0 else None
         )
+        if rule.condition.intraday_touch and rule.condition.value > 0:
+            day = now_et().date().isoformat()
+            if kind is ConditionType.AFTERHOURS_GAIN:
+                peaks = self.store.afterhours_peaks(day)
+            elif kind is ConditionType.PREMARKET_GAIN:
+                peaks = self.store.premarket_peaks(day)
+            else:
+                peaks = self.store.peak_gains(day)
+            kept: list[Quote] = []
+            for quote in quotes:
+                key = quote.symbol.strip().upper()
+                candidates = [
+                    value
+                    for value in (quote.session_high_pct, quote.change_pct, peaks.get(key))
+                    if value is not None
+                ]
+                if not candidates:
+                    continue
+                peak = max(candidates)
+                quote.session_high_pct = peak
+                if kind is ConditionType.AFTERHOURS_GAIN:
+                    self.store.note_afterhours_peak(day, key, peak)
+                elif kind is ConditionType.PREMARKET_GAIN:
+                    self.store.note_premarket_peak(day, key, peak)
+                else:
+                    self.store.note_peak_gain(day, key, peak)
+                if peak > rule.condition.value:
+                    kept.append(quote)
+            quotes = kept
+            min_change = None
         return afterhours_leaders(
-            list(marks.values()),
+            quotes,
             rule.condition.top_n or 50,
             volume,
             min_change=min_change,

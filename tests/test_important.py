@@ -45,9 +45,20 @@ def test_rules_yaml_loads_important_block():
         ("afterhours-open-buy", "16:15", "盘后开始买入", False),
         ("afterhours-mid-buy", "17:30", "盘后中期买入", False),
         ("afterhours-open-mid-sell", "19:00", "盘后开始和中期卖出", False),
-        ("afterhours-late-buy", "19:45", "盘后后期买入", False),
+        ("afterhours-late-buy", "19:30", "盘后后期买入", False),
         ("afterhours-late-sell", "04:30", "盘后后期卖出", False),
     ]
+    regular_buy = next(item for item in live.important.reminders if item.key == "regular-buy")
+    assert regular_buy.include_upward_halts is True
+    open_buy = next(item for item in live.important.reminders if item.key == "afterhours-open-buy")
+    assert open_buy.rule_ids == ["afterhours-5d50-10", "afterhours-today50-10"]
+    assert open_buy.top_n == 5
+    mid_buy = next(item for item in live.important.reminders if item.key == "afterhours-mid-buy")
+    assert mid_buy.rule_ids == ["afterhours-5d50-10", "afterhours-top5"]
+    assert mid_buy.top_n == 5
+    late_buy = next(item for item in live.important.reminders if item.key == "afterhours-late-buy")
+    assert late_buy.rule_ids == ["afterhours-5d50-10", "afterhours-top5"]
+    assert late_buy.top_n == 5
     assert live.important.watched_symbols.symbols == ["AEHL", "OMSW"]
     assert live.important.watched_symbols.min_change == 10
     # All singles → 今日自选 (半点榜默认不进). Lists below unused (kept empty).
@@ -68,6 +79,8 @@ def test_rules_yaml_loads_important_block():
         "regular-halt50-fade-board",
         "regular-halt50-rebound",
         "regular-near-peak-35",
+        "premarket-5d50-10",
+        "premarket-5d50-10-board",
         "premarket-50-rebound",
         "overnight-50-rebound",
     ]
@@ -187,6 +200,33 @@ def test_rules_yaml_loads_important_block():
     assert live_near.condition.late_session_hours == 3.75
     assert live_near.condition.late_session_end_hours == 2
     assert live_near.once_per_session is True
+    live_pm_5d50 = next(rule for rule in live.rules if rule.id == "premarket-5d50-10")
+    assert live_pm_5d50.name == "盘前涨超10%过去5天涨超50%的股票"
+    assert live_pm_5d50.notify == "Important-reminder"
+    assert live_pm_5d50.once_per_session is True
+    assert live_pm_5d50.condition.type is ConditionType.PREMARKET_GAIN
+    assert live_pm_5d50.condition.value == 10
+    assert live_pm_5d50.condition.min_recent_day_change == 50
+    assert live_pm_5d50.condition.recent_day_count == 5
+    assert live_pm_5d50.condition.recent_day_close is True
+    assert live_pm_5d50.condition.intraday_touch is True
+    assert live_pm_5d50.condition.min_session_elapsed_minutes == 15
+    assert live_pm_5d50.condition.min_volume == 10_000
+    assert _is_high_priority(live.important, live_pm_5d50)
+    live_pm_5d50_board = next(
+        rule for rule in live.rules if rule.id == "premarket-5d50-10-board"
+    )
+    assert live_pm_5d50_board.name == live_pm_5d50.name
+    assert live_pm_5d50_board.board_notify is False
+    assert live_pm_5d50_board.condition.type is ConditionType.PREMARKET_GAIN
+    assert live_pm_5d50_board.condition.value == 10
+    assert live_pm_5d50_board.condition.min_recent_day_change == 50
+    assert live_pm_5d50_board.condition.recent_day_count == 5
+    assert live_pm_5d50_board.condition.recent_day_close is True
+    assert live_pm_5d50_board.condition.intraday_touch is True
+    assert live_pm_5d50_board.condition.top_n == 50
+    assert live_pm_5d50_board.condition.board_interval_minutes == 5
+    assert live_pm_5d50_board.condition.min_session_elapsed_minutes == 15
     live_pm_rebound = next(rule for rule in live.rules if rule.id == "premarket-50-rebound")
     assert live_pm_rebound.name == "盘前涨超50%的股票"
     assert live_pm_rebound.notify == "Premarket-50-rebound"
@@ -401,7 +441,7 @@ def test_important_reminders_merge_into_due_window():
             ),
             ImportantReminderConfig(
                 key="afterhours-late-buy",
-                at="19:45",
+                at="19:30",
                 label="盘后后期买入",
                 high_priority=False,
             ),
@@ -431,7 +471,7 @@ def test_important_reminders_merge_into_due_window():
     )
     assert [item.key for item in due_mid_sell] == ["afterhours-open-mid-sell"]
     due_late_buy = due_check_reminders(
-        datetime(2026, 10, 15, 19, 45, tzinfo=ET), extra=extra
+        datetime(2026, 10, 15, 19, 30, tzinfo=ET), extra=extra
     )
     assert [item.key for item in due_late_buy] == ["afterhours-late-buy"]
     due_late_sell = due_check_reminders(
@@ -541,3 +581,237 @@ def test_live_rules_top5_skips_important_and_session_groups():
     )
     assert not _wants_important_watchlist(config, top5, board=True)
     assert not _wants_important_watchlist(config, top5, board=False)
+
+
+def test_open_buy_reminder_lists_each_rule_top_n():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+
+    engine = MonitorEngine.__new__(MonitorEngine)
+    today = Rule(
+        id="afterhours-today50-10",
+        name="盘后涨超10%今天涨超50%的股票",
+        description="d",
+        group="盘后",
+        symbol="*",
+        condition=Condition(type=ConditionType.AFTERHOURS_GAIN, value=10),
+    )
+    past = Rule(
+        id="afterhours-5d50-10",
+        name="盘后涨超10%过去5天涨超50%的股票",
+        description="d",
+        group="盘后",
+        symbol="*",
+        condition=Condition(type=ConditionType.AFTERHOURS_GAIN, value=10),
+    )
+
+    async def fake_match(rule: Rule) -> list[Quote]:
+        if rule.id == "afterhours-today50-10":
+            return [
+                Quote(symbol="LOW", price=1.0, change_pct=11.0),
+                Quote(symbol="HIGH", price=2.0, change_pct=28.0),
+                Quote(symbol="MID", price=1.5, change_pct=16.0),
+            ]
+        return [Quote(symbol="PAST", price=3.0, change_pct=12.0)]
+
+    engine._match_saved_day = AsyncMock(side_effect=fake_match)  # type: ignore[method-assign]
+    lines = asyncio.run(engine._reminder_top_lines([past, today], 5))
+    assert lines[0] == "盘后涨超10%过去5天涨超50%的股票前5"
+    assert lines[1] == "PAST\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+12.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$3.00"
+    from monitor.engine import REMINDER_DIVIDER
+
+    assert lines[2:5] == ["", REMINDER_DIVIDER, ""]
+    assert lines[5] == "盘后涨超10%今天涨超50%的股票前5"
+    assert lines[6:9] == [
+        "HIGH\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+28.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$2.00",
+        "MID\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+16.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$1.50",
+        "LOW\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+11.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$1.00",
+    ]
+
+
+def test_reminder_rows_show_session_change_not_regular_close():
+    from monitor.engine import _reminder_stock_fields
+    from monitor.models import Quote
+
+    quote = Quote(
+        symbol="HIGH",
+        price=2.4,
+        change_pct=18.0,
+        regular_price=2.0,
+        regular_change_pct=5.0,
+    )
+    assert _reminder_stock_fields("HIGH", quote) == ("HIGH", "+18.0%", "$2.40")
+
+
+def test_buy_reminders_put_a_blank_line_before_the_stock_lists():
+    from monitor.engine import _reminder_body
+
+    text = _reminder_body(
+        "盘后开始买入",
+        ["盘后涨超10%今天涨超50%的股票前5", "HIGH\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+28.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$2.00"],
+    )
+    assert text.startswith("盘后涨超10%今天涨超50%的股票前5\n")
+    assert "请检查" not in text
+    assert _reminder_body("盘中卖出", None) == "盘中卖出"
+
+
+def test_reminder_rows_align_ticker_change_and_price_columns():
+    from monitor.engine import _align_reminder_rows
+
+    lines = _align_reminder_rows(
+        [
+            ("GVH", "+51.5%", "$1.06"),
+            ("AIIO", "+137.1%", "$10.63"),
+            ("XHG", "-11.4%", "$2.96"),
+        ]
+    )
+    assert lines == [
+        "GVH\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+51.5%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$1.06",
+        "AIIO\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+137.1%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$10.63",
+        "XHG\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0-11.4%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$2.96",
+    ]
+
+
+def test_afterhours_reminder_body_starts_with_the_stock_lists():
+    from monitor.engine import _reminder_pushover_html
+
+    text = (
+        "盘后涨超10%过去5天涨超50%的股票前5\n"
+        "POLA\u00a0\u00a0\u00a0\u00a0+11.7%\u00a0\u00a0\u00a0\u00a0$0.28\n\n"
+        "今日盘后涨幅最高前5的股票前5\n"
+        "KAPA\u00a0\u00a0\u00a0\u00a0+143.0%\u00a0\u00a0\u00a0\u00a0$0.78"
+    )
+    html_body = _reminder_pushover_html(text)
+    assert html_body.startswith("<b>盘后涨超10%过去5天涨超50%的股票前5</b>\n")
+    assert '<a href="amihexin://">POLA</a>' in html_body
+    assert "<b>今日盘后涨幅最高前5的股票前5</b>" in html_body
+    assert '<a href="amihexin://">KAPA</a>' in html_body
+    assert "<font" not in html_body
+    assert "请检查" not in html_body
+
+
+def test_regular_buy_reminder_links_tickers_like_other_alerts():
+    from monitor.engine import _reminder_pushover_html, _reminder_slack_links
+
+    text = "HIGH\u00a0\u00a0\u00a0\u00a0+48.0%\u00a0\u00a0\u00a0\u00a0$3.40"
+    html_body = _reminder_pushover_html(text)
+    assert html_body == '<a href="amihexin://">HIGH</a>\u00a0\u00a0\u00a0\u00a0+48.0%\u00a0\u00a0\u00a0\u00a0$3.40'
+    assert "<tt>" not in html_body
+    assert "<font" not in html_body
+    slack_body = _reminder_slack_links(text)
+    assert "<https://www.moomoo.com/stock/HIGH-US|HIGH>" in slack_body
+
+
+def test_regular_buy_reminder_lists_all_upward_halts(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+    from monitor.store import Store
+
+    store = Store(tmp_path)
+    store.note_spike("2026-12-11", "upward_halt", "LOW", datetime(2026, 12, 11, 10, 0, tzinfo=ET))
+    store.note_spike("2026-12-11", "upward_halt", "HIGH", datetime(2026, 12, 11, 10, 5, tzinfo=ET))
+    engine = MonitorEngine.__new__(MonitorEngine)
+    engine.store = store
+    engine.moomoo = object()
+    engine._trend_moomoo = None
+    engine._moomoo_snapshots = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "LOW": Quote(symbol="LOW", price=1.2, change_pct=22.0, volume=6_000_000),
+            "HIGH": Quote(symbol="HIGH", price=3.4, change_pct=48.0, volume=2_000_000),
+            "SKIP": Quote(symbol="SKIP", price=2.0, change_pct=80.0, volume=100),
+        }
+    )
+    engine._entity_changes = AsyncMock(  # type: ignore[method-assign]
+        return_value={"LOW": 4.0, "HIGH": 6.0, "SKIP": 9.0}
+    )
+    engine._halt_or_day_pool_symbols = lambda _rule: ["HIGH", "LOW", "SKIP"]  # type: ignore[method-assign]
+    store.note_spike("2026-12-11", "upward_halt", "SKIP", datetime(2026, 12, 11, 10, 10, tzinfo=ET))
+    from monitor.models import RulesConfig
+
+    config = RulesConfig(
+        rules=[
+            Rule(
+                id="regular-halt50-rebound",
+                name="盘中熔断或50%的股票",
+                description="d",
+                group="盘中",
+                symbol="*",
+                condition=Condition(
+                    type=ConditionType.REGULAR_GAIN,
+                    value=0,
+                    min_turnover=5_000_000,
+                    include_circuit_breaker=True,
+                    min_regular_touch=50,
+                ),
+            )
+        ]
+    )
+    from unittest.mock import patch
+
+    with patch("monitor.engine.now_et") as now:
+        now.return_value = datetime(2026, 12, 11, 12, 30, tzinfo=ET)
+        lines = asyncio.run(engine._reminder_halt_lines(config))
+    assert lines == [
+        "HIGH\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+48.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$3.40",
+        "LOW\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+22.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$1.20",
+    ]
+
+
+def test_mid_buy_reminder_uses_afterhours_top_board():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from monitor.engine import MonitorEngine
+    from monitor.models import Quote
+
+    engine = MonitorEngine.__new__(MonitorEngine)
+    past = Rule(
+        id="afterhours-5d50-10",
+        name="盘后涨超10%过去5天涨超50%的股票",
+        description="d",
+        group="盘后",
+        symbol="*",
+        condition=Condition(type=ConditionType.AFTERHOURS_GAIN, value=10),
+    )
+    top5 = Rule(
+        id="afterhours-top5",
+        name="今日盘后涨幅最高前5的股票",
+        description="d",
+        group="盘后",
+        symbol="*",
+        condition=Condition(
+            type=ConditionType.AFTERHOURS_GAIN,
+            value=0,
+            top_n=5,
+            min_volume=100_000,
+        ),
+    )
+    engine._match_saved_day = AsyncMock(  # type: ignore[method-assign]
+        return_value=[Quote(symbol="PAST", price=3.0, change_pct=12.0)]
+    )
+    engine._top_afterhours_by_peak = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            Quote(symbol="AAA", price=4.0, change_pct=40.0),
+            Quote(symbol="BBB", price=2.0, change_pct=22.0),
+        ]
+    )
+    lines = asyncio.run(engine._reminder_top_lines([past, top5], 5))
+    engine._top_afterhours_by_peak.assert_awaited_once()
+    from monitor.engine import REMINDER_DIVIDER
+
+    assert lines == [
+        "盘后涨超10%过去5天涨超50%的股票前5",
+        "PAST\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+12.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$3.00",
+        "",
+        REMINDER_DIVIDER,
+        "",
+        "今日盘后涨幅最高前5的股票前5",
+        "AAA\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+40.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$4.00",
+        "BBB\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0+22.0%\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0$2.00",
+    ]

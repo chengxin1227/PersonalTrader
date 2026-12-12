@@ -170,6 +170,8 @@ def test_live_rules_once_per_session_flags():
     assert by_id["afterhours-5d50-10-board"].once_per_session is False
     assert by_id["afterhours-today-drop40-5"].once_per_session is True
     assert by_id["afterhours-50-rebound"].once_per_session is True
+    assert by_id["premarket-5d50-10"].once_per_session is True
+    assert by_id["premarket-5d50-10-board"].once_per_session is False
     assert by_id["premarket-50-rebound"].once_per_session is True
     assert by_id["overnight-50-rebound"].once_per_session is True
     assert by_id["regular-halt50-fade-board"].once_per_session is False
